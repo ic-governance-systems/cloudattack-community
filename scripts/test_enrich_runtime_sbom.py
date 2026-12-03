@@ -1,11 +1,20 @@
 """Tests for traceable runtime SBOM licence enrichment."""
 import hashlib
+import io
 import json
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from enrich_runtime_sbom import CLOUDATTACK_LICENSE, GO_LICENSE, YAML_LICENSE, enrich
+from enrich_runtime_sbom import (
+    CLOUDATTACK_LICENSE,
+    GO_LICENSE,
+    YAML_LICENSE,
+    enrich,
+)
+
+RC4_SYFT_CONTAINER_DIGEST = "c34080303c450187ef0e9fe29475c17987c7f647778339ebab74541f043b58fd"
 
 
 class RuntimeSbomEnrichmentTests(unittest.TestCase):
@@ -16,8 +25,10 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.output = self.directory / "reviewed.spdx.json"
         self.license = self.directory / "LICENSE"
         self.archive = self.directory / "archive.tar.gz"
+        self.binary = self.directory / "cloudattack"
         self.license.write_text("custom community terms\n", encoding="utf-8")
         self.archive.write_bytes(b"qualified archive")
+        self.binary.write_bytes(b"exact qualified cloudattack executable")
         self.document = {
             "spdxVersion": "SPDX-2.3",
             "SPDXID": "SPDXRef-DOCUMENT",
@@ -30,6 +41,92 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
             ],
         }
         self.write_raw()
+
+    def prepare_container_sbom(self, *, app_version="v1.1.0-rc.4", revision="a" * 40):
+        self.image_reference = "cloudattack:qualified-amd64"
+        self.architecture = "amd64"
+        config = {
+            "architecture": self.architecture,
+            "os": "linux",
+            "config": {
+                "Labels": {
+                    "org.opencontainers.image.version": "1.1.0-rc.4",
+                    "org.opencontainers.image.revision": revision,
+                    "org.opencontainers.image.licenses": CLOUDATTACK_LICENSE,
+                },
+                "Entrypoint": ["/cloudattack"],
+                "User": "65532:65532",
+            },
+        }
+        config_bytes = json.dumps(config, separators=(",", ":"), sort_keys=True).encode()
+        config_hex = hashlib.sha256(config_bytes).hexdigest()
+        config_path = f"blobs/sha256/{config_hex}"
+        layer_buffer = io.BytesIO()
+        with tarfile.open(fileobj=layer_buffer, mode="w") as layer:
+            binary_info = tarfile.TarInfo("cloudattack")
+            binary_info.size = self.binary.stat().st_size
+            binary_info.mode = 0o555
+            layer.addfile(binary_info, io.BytesIO(self.binary.read_bytes()))
+        layer_bytes = layer_buffer.getvalue()
+        manifest_bytes = json.dumps([{
+            "Config": config_path,
+            "RepoTags": [self.image_reference],
+            "Layers": ["layer.tar"],
+        }], separators=(",", ":")).encode()
+        with tarfile.open(self.archive, mode="w") as image:
+            for name, content in (("manifest.json", manifest_bytes), (config_path, config_bytes), ("layer.tar", layer_bytes)):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                image.addfile(info, io.BytesIO(content))
+        self.image_digest = f"sha256:{config_hex}"
+        self.document["packages"][0]["versionInfo"] = app_version
+        self.document["packages"][0]["externalRefs"] = [{
+            "referenceCategory": "PACKAGE-MANAGER",
+            "referenceLocator": f"pkg:golang/cloudattack-community@{app_version}",
+            "referenceType": "purl",
+        }]
+        self.document["packages"].append({
+            "name": "cloudattack",
+            "SPDXID": "SPDXRef-DocumentRoot-Image-cloudattack",
+            "versionInfo": "qualification",
+            "primaryPackagePurpose": "CONTAINER",
+            "licenseDeclared": "NOASSERTION",
+            "licenseConcluded": "NOASSERTION",
+            "checksums": [{"algorithm": "SHA256", "checksumValue": RC4_SYFT_CONTAINER_DIGEST}],
+            "externalRefs": [{
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceLocator": f"pkg:oci/cloudattack@sha256%3A{RC4_SYFT_CONTAINER_DIGEST}?arch=amd64&tag=qualification",
+                "referenceType": "purl",
+            }],
+        })
+        self.document["files"] = [{
+            "SPDXID": "SPDXRef-File-cloudattack",
+            "fileName": "cloudattack",
+            "checksums": [{"algorithm": "SHA256", "checksumValue": hashlib.sha256(self.binary.read_bytes()).hexdigest()}],
+        }]
+        self.document["relationships"] = [
+            {"spdxElementId": "SPDXRef-DOCUMENT", "relatedSpdxElement": "SPDXRef-DocumentRoot-Image-cloudattack", "relationshipType": "DESCRIBES"},
+            {"spdxElementId": "SPDXRef-DocumentRoot-Image-cloudattack", "relatedSpdxElement": "SPDXRef-App", "relationshipType": "CONTAINS"},
+            {"spdxElementId": "SPDXRef-DocumentRoot-Image-cloudattack", "relatedSpdxElement": "SPDXRef-Yaml", "relationshipType": "CONTAINS"},
+            {"spdxElementId": "SPDXRef-DocumentRoot-Image-cloudattack", "relatedSpdxElement": "SPDXRef-Stdlib", "relationshipType": "CONTAINS"},
+            {"spdxElementId": "SPDXRef-App", "relatedSpdxElement": "SPDXRef-File-cloudattack", "relationshipType": "OTHER", "comment": "evident-by: package file"},
+        ]
+        self.write_raw()
+
+    def enrich_container(self):
+        return enrich(
+            self.raw,
+            self.output,
+            self.license,
+            self.archive,
+            "1.1.0-rc.4",
+            "a" * 40,
+            "1.26.11",
+            self.image_digest,
+            self.image_reference,
+            self.architecture,
+            self.binary,
+        )
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -67,7 +164,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "yaml.v3 version"):
             enrich(self.raw, self.output, self.license, self.archive, "1.1.0-rc.4", "a" * 40, "1.26.11")
 
-    def test_maps_scanner_cpe_alias_to_verified_application(self) -> None:
+    def test_maps_native_scanner_cpe_alias_to_verified_application(self) -> None:
         self.document["packages"].append({
             "name": "cloudattack", "SPDXID": "SPDXRef-AppAlias", "versionInfo": "UNKNOWN",
             "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION",
@@ -86,6 +183,82 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.write_raw()
         with self.assertRaisesRegex(ValueError, "alias has an unexpected version"):
             enrich(self.raw, self.output, self.license, self.archive, "1.1.0-rc.4", "a" * 40, "1.26.11")
+
+    def test_accepts_actual_syft_container_root_package_and_preserves_its_identity(self) -> None:
+        self.prepare_container_sbom()
+        original = self.raw.read_bytes()
+        evidence = self.enrich_container()
+        reviewed = json.loads(self.output.read_text(encoding="utf-8"))
+        container = next(item for item in reviewed["packages"] if item["name"] == "cloudattack")
+        app = next(item for item in reviewed["packages"] if item["name"] == "cloudattack-community")
+        self.assertEqual(self.raw.read_bytes(), original)
+        self.assertEqual(container["versionInfo"], "qualification")
+        self.assertEqual(container["primaryPackagePurpose"], "CONTAINER")
+        self.assertEqual(container["licenseDeclared"], "NOASSERTION")
+        self.assertEqual(app["versionInfo"], "v1.1.0-rc.4")
+        self.assertEqual(evidence["container_identity"]["scanner_image_digest"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
+        self.assertIn("scanner's OCI container root package was validated", reviewed["annotations"][0]["comment"])
+
+    def test_rejects_wrong_application_version_in_container_sbom(self) -> None:
+        self.prepare_container_sbom(app_version="v9.9.9")
+        with self.assertRaisesRegex(ValueError, "application version is missing, dirty, or inconsistent"):
+            self.enrich_container()
+
+    def test_rejects_wrong_image_identity(self) -> None:
+        self.prepare_container_sbom()
+        self.document["packages"][-1]["externalRefs"][0]["referenceLocator"] = "pkg:oci/cloudattack@sha256%3A" + "0" * 64 + "?arch=amd64&tag=qualification"
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "PURL does not match"):
+            self.enrich_container()
+
+    def test_rejects_missing_container_identity_relationship(self) -> None:
+        self.prepare_container_sbom()
+        self.document["relationships"] = [item for item in self.document["relationships"] if item["relationshipType"] != "DESCRIBES"]
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "does not describe"):
+            self.enrich_container()
+
+    def test_rejects_duplicate_container_package(self) -> None:
+        self.prepare_container_sbom()
+        self.document["packages"].append(dict(self.document["packages"][-1]))
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "unexpected or duplicate package"):
+            self.enrich_container()
+
+    def test_rejects_unknown_container_package_version(self) -> None:
+        self.prepare_container_sbom()
+        self.document["packages"][-1]["versionInfo"] = "UNKNOWN"
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "expected qualification image"):
+            self.enrich_container()
+
+    def test_rejects_tampered_source_revision_label(self) -> None:
+        self.prepare_container_sbom(revision="b" * 40)
+        with self.assertRaisesRegex(ValueError, "labels do not match"):
+            self.enrich_container()
+
+    def test_rejects_incorrect_executable_checksum(self) -> None:
+        self.prepare_container_sbom()
+        self.document["files"][0]["checksums"][0]["checksumValue"] = "0" * 64
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "executable file checksum"):
+            self.enrich_container()
+
+    def test_rejects_incorrect_container_licence_metadata(self) -> None:
+        self.prepare_container_sbom()
+        self.document["packages"][-1]["licenseDeclared"] = CLOUDATTACK_LICENSE
+        self.write_raw()
+        with self.assertRaisesRegex(ValueError, "aggregate licence metadata"):
+            self.enrich_container()
+
+    def test_failed_container_enrichment_retention_is_configured(self) -> None:
+        workflow = (Path(__file__).parents[1] / ".github/workflows/container.yml").read_text(encoding="utf-8")
+        diagnostic_step = workflow.split("- name: Retain raw SBOM and image archive after qualification failure", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: ${{ failure() }}", diagnostic_step)
+        self.assertIn("image-sbom-${{ matrix.arch }}.raw.spdx.json", diagnostic_step)
+        self.assertIn("cloudattack-image-${{ matrix.arch }}.tar", diagnostic_step)
+        self.assertIn("container-diagnostic-${{ matrix.arch }}.txt", diagnostic_step)
+        self.assertIn("retention-days: 7", diagnostic_step)
 
 
 if __name__ == "__main__":

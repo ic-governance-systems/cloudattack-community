@@ -6,7 +6,13 @@ import json
 import re
 from pathlib import Path
 
-from enrich_runtime_sbom import CLOUDATTACK_LICENSE, GO_LICENSE, YAML_LICENSE
+from enrich_runtime_sbom import (
+    CLOUDATTACK_LICENSE,
+    GO_LICENSE,
+    YAML_LICENSE,
+    inspect_saved_image,
+    verify_container_image_package,
+)
 
 
 ARCHITECTURES = ("amd64", "arm64")
@@ -67,6 +73,30 @@ def verify(directory: Path, release_tag: str, revision: str) -> dict[str, dict]:
             raise ValueError(f"{architecture} SBOM is not a valid SPDX JSON document")
         if not isinstance(raw_document, dict) or raw_document.get("spdxVersion") != "SPDX-2.3" or not raw_document.get("SPDXID"):
             raise ValueError(f"{architecture} raw scanner SBOM is not a valid SPDX JSON document")
+        expected_version = release_tag.removeprefix("v")
+        executable_sha256 = inspect_saved_image(
+            archive,
+            record["image_reference"],
+            record["image_id"],
+            expected_version,
+            revision,
+            architecture,
+        )
+        for document, description in ((raw_document, "raw scanner"), (sbom_document, "reviewed")):
+            try:
+                verify_container_image_package(
+                    document,
+                    version=expected_version,
+                    image_reference=record["image_reference"],
+                    architecture=architecture,
+                    executable_sha256=executable_sha256,
+                )
+            except ValueError as error:
+                raise ValueError(f"{architecture} {description} SBOM container identity is invalid: {error}") from None
+        raw_container = next(item for item in raw_document["packages"] if item.get("name") == "cloudattack")
+        reviewed_container = next(item for item in sbom_document["packages"] if item.get("name") == "cloudattack")
+        if raw_container != reviewed_container or raw_document.get("relationships") != sbom_document.get("relationships") or raw_document.get("files") != sbom_document.get("files"):
+            raise ValueError(f"{architecture} reviewed SBOM changed scanner container identity, relationships, or file evidence")
         sbom_packages = sbom_document.get("packages")
         raw_packages = raw_document.get("packages")
         if not isinstance(sbom_packages, list) or not isinstance(raw_packages, list) or any(not isinstance(item, dict) for item in sbom_packages + raw_packages):
@@ -79,15 +109,6 @@ def verify(directory: Path, release_tag: str, revision: str) -> dict[str, dict]:
         }
         if any(name not in packages or (packages[name].get("licenseDeclared"), packages[name].get("licenseConcluded")) != licenses for name, licenses in required.items()):
             raise ValueError(f"{architecture} container SBOM runtime licence metadata is incomplete")
-        expected_version = release_tag.removeprefix("v")
-        aliases = [item for item in sbom_packages if item.get("name") == "cloudattack"]
-        if len(aliases) > 1 or any(
-            item.get("versionInfo") != f"v{expected_version}"
-            or item.get("licenseDeclared") != CLOUDATTACK_LICENSE
-            or item.get("licenseConcluded") != CLOUDATTACK_LICENSE
-            for item in aliases
-        ):
-            raise ValueError(f"{architecture} container SBOM alias has unknown or inconsistent licence/version metadata")
         for name, version in (("cloudattack-community", f"v{expected_version}"), ("gopkg.in/yaml.v3", "v3.0.1")):
             raw_matches = [item for item in raw_packages if item.get("name") == name]
             if len(raw_matches) != 1 or raw_matches[0].get("versionInfo") != version or packages[name].get("versionInfo") != version:

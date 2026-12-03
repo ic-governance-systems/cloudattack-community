@@ -124,6 +124,7 @@ jobs:
           image: cloudattack:qualification
           format: spdx-json
           output-file: image-sbom-${{ matrix.arch }}.raw.spdx.json
+          syft-version: v1.57.2
           upload-artifact: false
           upload-release-assets: false
           dependency-snapshot: false
@@ -160,7 +161,9 @@ jobs:
             --raw "$raw_sbom" --output "$sbom_file" --license LICENSE \
             --archive "$image_archive" --version "${RELEASE_TAG#v}" \
             --revision "$RELEASE_REVISION" --go-version "$go_version" \
-            --image-digest "$image_id"
+            --image-digest "$image_id" --image-reference "$image_ref" \
+            --image-architecture "$TARGET_ARCH" \
+            --executable "container/cloudattack-$TARGET_ARCH"
           cat > "container-image-$TARGET_ARCH.json" <<EOF
           {
             "schema_version": 1,
