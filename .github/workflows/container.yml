@@ -90,9 +90,11 @@ jobs:
             echo "Container publication must be dispatched from the exact qualified release tag" >&2
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-          echo "workflow-source-revision=$source_revision" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+            echo "workflow-source-revision=$source_revision"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Record non-release diagnostic source context
         if: ${{ inputs.diagnostic-only }}
