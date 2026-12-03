@@ -1,0 +1,56 @@
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  CLOUDATTACK_VERSION: $(CloudAttackVersion)
+  CLOUDATTACK_LINUX_AMD64_SHA256: $(CloudAttackLinuxAmd64Sha256)
+
+steps:
+  - checkout: self
+    persistCredentials: false
+
+  - bash: |
+      set -euo pipefail
+      work="$(mktemp -d "${AGENT_TEMPDIRECTORY}/cloudattack-plan.XXXXXX")"
+      trap 'rm -rf -- "$work"' EXIT
+      if ! terraform init -backend=false >"$work/terraform-init.log" 2>&1; then
+        echo "Terraform initialization failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      if ! terraform plan -out="$work/plan.bin" -lock=false >"$work/terraform-plan.log" 2>&1; then
+        echo "Terraform planning failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      if ! terraform show -json "$work/plan.bin" >"$work/plan.json" 2>"$work/terraform-show.log"; then
+        echo "Terraform JSON conversion failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      archive="cloudattack_${CLOUDATTACK_VERSION}_linux_amd64.tar.gz"
+      curl --fail --location --silent --show-error \
+        "https://github.com/ic-governance-systems/cloudattack-community/releases/download/v${CLOUDATTACK_VERSION}/${archive}" \
+        --output "$work/$archive"
+      printf '%s  %s\n' "$CLOUDATTACK_LINUX_AMD64_SHA256" "$work/$archive" | sha256sum --check --status
+      tar --extract --gzip --no-same-owner --file "$work/$archive" --directory "$work"
+      set +e
+      "$work/cloudattack" scan --terraform-plan "$work/plan.json" --mode all --minimum-severity high --incomplete-analysis block --format sarif --redact-sensitive=true --output "$BUILD_ARTIFACTSTAGINGDIRECTORY/cloudattack.sarif"
+      status=$?
+      set -e
+      exit "$status"
+    displayName: Verify engine, create local plan, and scan
+    env:
+      CLOUDATTACK_VERSION: $(CLOUDATTACK_VERSION)
+      CLOUDATTACK_LINUX_AMD64_SHA256: $(CLOUDATTACK_LINUX_AMD64_SHA256)
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish sanitized SARIF only
+    condition: always()
+    inputs:
+      targetPath: $(Build.ArtifactStagingDirectory)/cloudattack.sarif
+      artifact: cloudattack-sarif
+      publishLocation: pipeline
+
+# For OpenTofu, substitute the three terraform commands with their `tofu`
+# equivalents. Configure pipeline permissions so PR jobs receive no release secrets.

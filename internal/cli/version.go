@@ -6,8 +6,8 @@ import (
 	"cloudattack-community/internal/version"
 )
 
-const Version = version.Current
+var Version = version.Current
 
 func runVersion() {
-	fmt.Println("cloudattack version", Version)
+	fmt.Printf("cloudattack version %s (revision %s, built %s)\n", Version, version.Revision, version.BuildDate)
 }

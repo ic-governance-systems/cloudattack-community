@@ -1,0 +1,43 @@
+stages:
+  - security
+
+cloudattack-terraform:
+  stage: security
+  image: hashicorp/terraform:1.13.5
+  variables:
+    GIT_STRATEGY: fetch
+  before_script:
+    - apk add --no-cache bash curl coreutils tar
+  script:
+    - |
+      set -euo pipefail
+      work="$(mktemp -d "${TMPDIR:-/tmp}/cloudattack-plan.XXXXXX")"
+      trap 'rm -rf -- "$work"' EXIT
+      if ! terraform init -backend=false >"$work/terraform-init.log" 2>&1; then
+        echo "Terraform initialization failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      if ! terraform plan -out="$work/plan.bin" -lock=false >"$work/terraform-plan.log" 2>&1; then
+        echo "Terraform planning failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      if ! terraform show -json "$work/plan.bin" >"$work/plan.json" 2>"$work/terraform-show.log"; then
+        echo "Terraform JSON conversion failed; diagnostic output was withheld from CI logs" >&2
+        exit 2
+      fi
+      archive="cloudattack_${CLOUDATTACK_VERSION}_linux_amd64.tar.gz"
+      curl --fail --location --silent --show-error \
+        "https://github.com/ic-governance-systems/cloudattack-community/releases/download/v${CLOUDATTACK_VERSION}/${archive}" \
+        --output "$work/$archive"
+      printf '%s  %s\n' "$CLOUDATTACK_LINUX_AMD64_SHA256" "$work/$archive" | sha256sum --check --status
+      tar --extract --gzip --no-same-owner --file "$work/$archive" --directory "$work"
+      "$work/cloudattack" scan --terraform-plan "$work/plan.json" --mode all --minimum-severity high --incomplete-analysis block --format sarif --redact-sensitive=true --output cloudattack.sarif
+  artifacts:
+    when: always
+    paths:
+      - cloudattack.sarif
+    expire_in: 7 days
+
+# Protect CLOUDATTACK_VERSION and CLOUDATTACK_LINUX_AMD64_SHA256 as CI
+# variables. For OpenTofu, replace the Terraform plan commands with `tofu`.
+# Keep plan JSON outside artifact paths and restrict project permissions.

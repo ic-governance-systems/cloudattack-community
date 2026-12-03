@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"os"
+
+	"cloudattack-community/internal/formatter"
 )
 
 func Execute() int {
@@ -17,8 +19,10 @@ func Execute() int {
 	case "version":
 		runVersion()
 		return 0
+	case "baseline":
+		return runBaseline(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "Unknown command:", os.Args[1])
+		fmt.Fprintln(os.Stderr, "Unknown command:", formatter.SanitizeText(os.Args[1]))
 		printHelp()
 		return 2
 	}
@@ -31,6 +35,8 @@ func printHelp() {
 	fmt.Println("  cloudattack scan --input <file>")
 	fmt.Println("  cloudattack scan --terraform-plan <file>")
 	fmt.Println("  cloudattack scan --input <file> [--format text|json|sarif] [--fail-on <severity>] [provenance flags]")
+	fmt.Println("  cloudattack scan --input <file> [--mode report-only|new-or-changed|all] [--minimum-severity <severity>]")
+	fmt.Println("  cloudattack baseline create --from-report <json-report> --output <baseline-file>")
 	fmt.Println("  cloudattack version")
 	fmt.Println()
 }

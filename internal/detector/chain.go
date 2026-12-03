@@ -47,6 +47,7 @@ func DetectChains(roles []models.Role) []models.Finding {
 						IdentitySubject:  target.Address + "|" + target.Name,
 						IdentityPolicy:   policy.Address,
 						Evidence: models.FindingEvidence{
+							Provider:      "aws",
 							RoleReference: source.Name, PolicyReference: policy.Address,
 							ActionPatterns: append([]string{}, policy.Actions...), ResourcePatterns: []string{resource},
 							ConditionPresent: len(policy.Condition) > 0,

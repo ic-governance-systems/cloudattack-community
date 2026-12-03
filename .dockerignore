@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!container/
+!container/cloudattack-amd64
+!container/cloudattack-arm64

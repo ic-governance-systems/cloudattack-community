@@ -10,12 +10,20 @@ import (
 
 // JSONReport is the versioned public machine-readable scan contract.
 type JSONReport struct {
-	SchemaVersion string                 `json:"schema_version"`
-	Tool          JSONTool               `json:"tool"`
-	Scan          JSONScan               `json:"scan"`
-	Provenance    *models.ScanProvenance `json:"provenance,omitempty"`
-	Summary       JSONSummary            `json:"summary"`
-	Findings      []JSONFinding          `json:"findings"`
+	SchemaVersion string                       `json:"schema_version"`
+	Tool          JSONTool                     `json:"tool"`
+	Scan          JSONScan                     `json:"scan"`
+	Provenance    *models.ScanProvenance       `json:"provenance,omitempty"`
+	Summary       JSONSummary                  `json:"summary"`
+	Findings      []JSONFinding                `json:"findings"`
+	Analysis      models.AnalysisCompleteness  `json:"analysis"`
+	Gate          models.GateEvaluation        `json:"gate"`
+	Compatibility models.CompatibilityMetadata `json:"compatibility"`
+	Privacy       JSONPrivacy                  `json:"privacy"`
+}
+
+type JSONPrivacy struct {
+	SensitiveValuesRedacted bool `json:"sensitive_values_redacted"`
 }
 
 type JSONTool struct {
@@ -46,12 +54,19 @@ type JSONFinding struct {
 	Path                    []string                `json:"path"`
 	Limitations             []string                `json:"limitations,omitempty"`
 	RuleID                  string                  `json:"rule_id,omitempty"`
+	RuleVersion             string                  `json:"rule_version,omitempty"`
 	ResourceAddress         string                  `json:"resource_address,omitempty"`
 	RoleAddress             string                  `json:"role_address,omitempty"`
 	RelatedAddresses        []string                `json:"related_addresses,omitempty"`
 	StatementIndex          *int                    `json:"statement_index,omitempty"`
 	ChangeClassification    string                  `json:"change_classification,omitempty"`
 	ChangeSummary           string                  `json:"change_summary,omitempty"`
+	ChangeID                string                  `json:"change_id,omitempty"`
+	RiskImpact              string                  `json:"risk_impact,omitempty"`
+	RiskImpactSummary       string                  `json:"risk_impact_summary,omitempty"`
+	GateOutcome             string                  `json:"gate_outcome,omitempty"`
+	BaselineReference       string                  `json:"baseline_reference,omitempty"`
+	ExceptionReference      string                  `json:"exception_reference,omitempty"`
 	FindingID               string                  `json:"finding_id,omitempty"`
 	IdentityStatus          string                  `json:"identity_status,omitempty"`
 	PreviousResourceAddress string                  `json:"previous_resource_address,omitempty"`
@@ -66,16 +81,20 @@ func ToJSON(report models.Report) (string, error) {
 		sourceType = "aws-iam-json"
 	}
 	output := JSONReport{
-		SchemaVersion: "1.1",
+		SchemaVersion: "1.2",
 		Tool: JSONTool{
 			Name:    "cloudattack",
 			Edition: "community",
 			Version: version.Current,
 		},
-		Scan:       JSONScan{SourceType: sourceType},
-		Provenance: report.Provenance,
-		Summary:    JSONSummary{},
-		Findings:   make([]JSONFinding, 0, len(report.Findings)),
+		Scan:          JSONScan{SourceType: sourceType},
+		Provenance:    report.Provenance,
+		Analysis:      report.Analysis,
+		Gate:          report.Gate,
+		Compatibility: report.Compatibility,
+		Privacy:       JSONPrivacy{SensitiveValuesRedacted: report.SensitiveValuesRedacted},
+		Summary:       JSONSummary{},
+		Findings:      make([]JSONFinding, 0, len(report.Findings)),
 	}
 
 	for _, finding := range report.Findings {
@@ -109,12 +128,19 @@ func ToJSON(report models.Report) (string, error) {
 			Path:                    path,
 			Limitations:             finding.Limitations,
 			RuleID:                  finding.RuleID,
+			RuleVersion:             finding.RuleVersion,
 			ResourceAddress:         finding.ResourceAddress,
 			RoleAddress:             finding.RoleAddress,
 			RelatedAddresses:        finding.RelatedAddresses,
 			StatementIndex:          finding.StatementIndex,
 			ChangeClassification:    string(finding.ChangeClassification),
 			ChangeSummary:           finding.ChangeSummary,
+			ChangeID:                finding.ChangeID,
+			RiskImpact:              string(finding.RiskImpact),
+			RiskImpactSummary:       finding.RiskImpactSummary,
+			GateOutcome:             finding.GateOutcome,
+			BaselineReference:       finding.BaselineReference,
+			ExceptionReference:      finding.ExceptionReference,
 			FindingID:               finding.FindingID,
 			IdentityStatus:          finding.IdentityStatus,
 			PreviousResourceAddress: finding.PreviousResourceAddress,

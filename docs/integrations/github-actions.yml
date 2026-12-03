@@ -1,0 +1,58 @@
+name: Terraform IAM gate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cloudattack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare plan in temporary storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/cloudattack-plan.XXXXXX")"
+          echo "CLOUDATTACK_PLAN_DIR=$work" >> "$GITHUB_ENV"
+          if ! terraform init -backend=false >"$work/terraform-init.log" 2>&1; then
+            echo "Terraform initialization failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+          if ! terraform plan -out="$work/plan.bin" -lock=false >"$work/terraform-plan.log" 2>&1; then
+            echo "Terraform planning failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+          if ! terraform show -json "$work/plan.bin" >"$work/plan.json" 2>"$work/terraform-show.log"; then
+            echo "Terraform JSON conversion failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+      - name: Scan with verified released engine
+        id: cloudattack
+        uses: ic-governance-systems/cloudattack-community@<reviewed-immutable-commit-sha>
+        with:
+          terraform-plan: ${{ env.CLOUDATTACK_PLAN_DIR }}/plan.json
+          engine-version: ${{ vars.CLOUDATTACK_VERSION }}
+          engine-sha256: ${{ vars.CLOUDATTACK_LINUX_AMD64_SHA256 }}
+          mode: new-or-changed
+          minimum-severity: high
+          incomplete-analysis: block
+          format: sarif
+          redact-sensitive: true
+      - name: Retain sanitized report only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudattack-sarif
+          path: cloudattack.sarif
+          if-no-files-found: ignore
+
+      - name: Remove temporary Terraform plan
+        if: ${{ always() }}
+        shell: bash
+        run: rm -rf -- "$CLOUDATTACK_PLAN_DIR"
+
+# Replace the step above's Terraform commands with `tofu init`, `tofu plan`,
+# and `tofu show -json` for OpenTofu projects. Do not upload CLOUDATTACK_PLAN_DIR.

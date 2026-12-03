@@ -41,3 +41,15 @@ func TestToTextAlwaysPrintsPathAndSummary(t *testing.T) {
 		t.Fatalf("expected limitations to be rendered, got:\n%s", output)
 	}
 }
+
+func TestToTextSanitizesUntrustedTerminalText(t *testing.T) {
+	output := ToText(FromFindings([]models.Finding{{
+		Severity: "HIGH",
+		Title:    "Suspicious\x1b[31m\nINJECTED",
+		Role:     "role\r\nForged log entry",
+		Path:     []string{"resource\u2028forged"},
+	}}))
+	if strings.ContainsAny(output, "\x1b\r\u2028\u2029") || strings.Contains(output, "\nINJECTED") || strings.Contains(output, "\nForged log entry") || strings.Contains(output, "\nforged") {
+		t.Fatalf("text report contains terminal or line injection: %q", output)
+	}
+}

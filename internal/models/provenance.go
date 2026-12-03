@@ -14,9 +14,11 @@ type ScanProvenance struct {
 }
 
 type ScannerProvenance struct {
-	Name    string `json:"name"`
-	Edition string `json:"edition"`
-	Version string `json:"version"`
+	Name      string `json:"name"`
+	Edition   string `json:"edition"`
+	Version   string `json:"version"`
+	Revision  string `json:"revision,omitempty"`
+	BuildDate string `json:"build_date,omitempty"`
 }
 
 type InputProvenance struct {

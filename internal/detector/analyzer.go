@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -72,7 +73,12 @@ func RunAnalysis(roles []models.Role) []models.Finding {
 		if unique[i].Role != unique[j].Role {
 			return unique[i].Role < unique[j].Role
 		}
-		return unique[i].Title < unique[j].Title
+		if unique[i].Title != unique[j].Title {
+			return unique[i].Title < unique[j].Title
+		}
+		left, _ := json.Marshal(unique[i])
+		right, _ := json.Marshal(unique[j])
+		return string(left) < string(right)
 	})
 
 	return unique

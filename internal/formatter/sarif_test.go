@@ -86,7 +86,7 @@ func TestTerraformChangeContextIsPreservedInJSONAndSARIF(t *testing.T) {
 		t.Fatalf("parse JSON: %v", err)
 	}
 	got := jsonReport.Findings[0]
-	if jsonReport.SchemaVersion != "1.1" || jsonReport.Provenance == nil || jsonReport.Provenance.ScanID != provenance.ScanID || got.ID != "passrole-risk" || got.RuleID != "passrole-risk" || got.FindingID != finding.FindingID || got.IdentityStatus != "stable" || got.ResourceAddress != finding.ResourceAddress || got.PreviousResourceAddress != finding.PreviousResourceAddress || got.Remediation != finding.Remediation || got.Evidence == nil || got.RoleAddress != finding.RoleAddress || got.StatementIndex == nil || *got.StatementIndex != statement || got.ChangeClassification != "introduced" || len(got.RelatedAddresses) != 1 {
+	if jsonReport.SchemaVersion != "1.2" || jsonReport.Provenance == nil || jsonReport.Provenance.ScanID != provenance.ScanID || got.ID != "passrole-risk" || got.RuleID != "passrole-risk" || got.FindingID != finding.FindingID || got.IdentityStatus != "stable" || got.ResourceAddress != finding.ResourceAddress || got.PreviousResourceAddress != finding.PreviousResourceAddress || got.Remediation != finding.Remediation || got.Evidence == nil || got.RoleAddress != finding.RoleAddress || got.StatementIndex == nil || *got.StatementIndex != statement || got.ChangeClassification != "introduced" || len(got.RelatedAddresses) != 1 {
 		t.Fatalf("JSON change context missing: %#v", got)
 	}
 

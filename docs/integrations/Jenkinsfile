@@ -1,0 +1,64 @@
+pipeline {
+  agent { label 'linux && amd64' }
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+  }
+
+  parameters {
+    string(name: 'CLOUDATTACK_VERSION', defaultValue: '', description: 'Exact qualified Community release version, without v')
+    string(name: 'CLOUDATTACK_LINUX_AMD64_SHA256', defaultValue: '', description: 'Release manifest SHA-256 for the Linux AMD64 archive')
+  }
+
+  environment {
+    CLOUDATTACK_VERSION = "${params.CLOUDATTACK_VERSION}"
+    CLOUDATTACK_LINUX_AMD64_SHA256 = "${params.CLOUDATTACK_LINUX_AMD64_SHA256}"
+  }
+
+  stages {
+    stage('Terraform plan and CloudAttack gate') {
+      steps {
+        sh '''#!/usr/bin/env bash
+          set -euo pipefail
+          work="$(mktemp -d "${TMPDIR:-/tmp}/cloudattack-plan.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          if ! terraform init -backend=false >"$work/terraform-init.log" 2>&1; then
+            echo "Terraform initialization failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+          if ! terraform plan -out="$work/plan.bin" -lock=false >"$work/terraform-plan.log" 2>&1; then
+            echo "Terraform planning failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+          if ! terraform show -json "$work/plan.bin" >"$work/plan.json" 2>"$work/terraform-show.log"; then
+            echo "Terraform JSON conversion failed; diagnostic output was withheld from CI logs" >&2
+            exit 2
+          fi
+
+          archive="cloudattack_${CLOUDATTACK_VERSION}_linux_amd64.tar.gz"
+          url="https://github.com/ic-governance-systems/cloudattack-community/releases/download/v${CLOUDATTACK_VERSION}/${archive}"
+          curl --fail --location --silent --show-error "$url" --output "$work/$archive"
+          printf '%s  %s\\n' "$CLOUDATTACK_LINUX_AMD64_SHA256" "$work/$archive" | sha256sum --check --status
+          tar --extract --gzip --no-same-owner --file "$work/$archive" --directory "$work"
+
+          set +e
+          "$work/cloudattack" scan --terraform-plan "$work/plan.json" --mode new-or-changed --minimum-severity high --incomplete-analysis block --format sarif --redact-sensitive=true --output "$WORKSPACE/cloudattack.sarif"
+          status=$?
+          set -e
+          exit "$status"
+        '''
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'cloudattack.sarif', allowEmptyArchive: true, fingerprint: false
+    }
+  }
+}
+
+// For OpenTofu, substitute `tofu init`, `tofu plan`, and `tofu show -json`.
+// Store the version and digest as controlled, non-secret Jenkins parameters;
+// do not expose provider credentials in shell output or publish raw plan JSON.

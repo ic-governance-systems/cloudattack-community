@@ -26,7 +26,11 @@ type SARIFRun struct {
 }
 
 type SARIFRunProperties struct {
-	CloudAttackProvenance *models.ScanProvenance `json:"cloudattackProvenance,omitempty"`
+	CloudAttackProvenance              *models.ScanProvenance        `json:"cloudattackProvenance,omitempty"`
+	CloudAttackAnalysis                *models.AnalysisCompleteness  `json:"cloudattackAnalysis,omitempty"`
+	CloudAttackGate                    *models.GateEvaluation        `json:"cloudattackGate,omitempty"`
+	CloudAttackCompatibility           *models.CompatibilityMetadata `json:"cloudattackCompatibility,omitempty"`
+	CloudAttackSensitiveValuesRedacted bool                          `json:"cloudattackSensitiveValuesRedacted,omitempty"`
 }
 
 type SARIFTool struct {
@@ -45,6 +49,7 @@ type SARIFRule struct {
 	Name                 string                 `json:"name"`
 	ShortDescription     SARIFMessage           `json:"shortDescription"`
 	DefaultConfiguration SARIFRuleConfiguration `json:"defaultConfiguration"`
+	Properties           map[string]string      `json:"properties,omitempty"`
 }
 
 type SARIFRuleConfiguration struct {
@@ -78,6 +83,13 @@ type SARIFProperties struct {
 	CloudAttackPreviousResourceAddress string                  `json:"cloudattackPreviousResourceAddress,omitempty"`
 	CloudAttackRemediation             string                  `json:"cloudattackRemediation,omitempty"`
 	CloudAttackEvidence                *models.FindingEvidence `json:"cloudattackEvidence,omitempty"`
+	CloudAttackRuleVersion             string                  `json:"cloudattackRuleVersion,omitempty"`
+	CloudAttackChangeID                string                  `json:"cloudattackChangeId,omitempty"`
+	CloudAttackRiskImpact              string                  `json:"cloudattackRiskImpact,omitempty"`
+	CloudAttackRiskImpactSummary       string                  `json:"cloudattackRiskImpactSummary,omitempty"`
+	CloudAttackGateOutcome             string                  `json:"cloudattackGateOutcome,omitempty"`
+	CloudAttackBaselineReference       string                  `json:"cloudattackBaselineReference,omitempty"`
+	CloudAttackExceptionReference      string                  `json:"cloudattackExceptionReference,omitempty"`
 }
 
 // ToSARIF converts internal findings into a deterministic SARIF 2.1.0 report.
@@ -106,6 +118,7 @@ func ToSARIF(report models.Report) (string, error) {
 				DefaultConfiguration: SARIFRuleConfiguration{
 					Level: sarifLevel(finding.Severity),
 				},
+				Properties: map[string]string{"cloudattackRuleVersion": finding.RuleVersion},
 			}
 		}
 
@@ -127,6 +140,13 @@ func ToSARIF(report models.Report) (string, error) {
 		properties.CloudAttackPreviousResourceAddress = finding.PreviousResourceAddress
 		properties.CloudAttackRemediation = finding.Remediation
 		properties.CloudAttackEvidence = findingEvidencePtr(finding.Evidence)
+		properties.CloudAttackRuleVersion = finding.RuleVersion
+		properties.CloudAttackChangeID = finding.ChangeID
+		properties.CloudAttackRiskImpact = string(finding.RiskImpact)
+		properties.CloudAttackRiskImpactSummary = finding.RiskImpactSummary
+		properties.CloudAttackGateOutcome = finding.GateOutcome
+		properties.CloudAttackBaselineReference = finding.BaselineReference
+		properties.CloudAttackExceptionReference = finding.ExceptionReference
 		result := SARIFResult{
 			RuleID: ruleID,
 			Level:  sarifLevel(finding.Severity),
@@ -142,7 +162,9 @@ func ToSARIF(report models.Report) (string, error) {
 		run.Results = append(run.Results, result)
 	}
 	if report.Provenance != nil {
-		run.Properties = &SARIFRunProperties{CloudAttackProvenance: report.Provenance}
+		run.Properties = &SARIFRunProperties{CloudAttackProvenance: report.Provenance, CloudAttackAnalysis: &report.Analysis, CloudAttackGate: &report.Gate, CloudAttackCompatibility: &report.Compatibility, CloudAttackSensitiveValuesRedacted: report.SensitiveValuesRedacted}
+	} else if report.Analysis.Status != "" || report.Gate.Mode != "" || report.Compatibility.EngineVersion != "" || report.SensitiveValuesRedacted {
+		run.Properties = &SARIFRunProperties{CloudAttackAnalysis: &report.Analysis, CloudAttackGate: &report.Gate, CloudAttackCompatibility: &report.Compatibility, CloudAttackSensitiveValuesRedacted: report.SensitiveValuesRedacted}
 	}
 
 	ruleIDs := make([]string, 0, len(rulesByID))

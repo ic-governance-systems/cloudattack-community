@@ -1,0 +1,395 @@
+name: Container qualification and distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Existing qualified Community release tag (for example v1.1.0-rc.1)
+        required: true
+        type: string
+      publish:
+        description: Push the tested image to GHCR and Docker Hub
+        required: true
+        default: false
+        type: boolean
+      release-run-id:
+        description: Successful Release qualification workflow run ID that contains the exact candidate artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the candidate artifact came from a successful tagged release run
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          PUBLISH_REQUESTED: ${{ inputs.publish }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$ ]]
+          [[ "$RELEASE_RUN_ID" =~ ^[0-9]{1,20}$ ]]
+          version="${RELEASE_TAG#v}"
+          mkdir -p dist container
+          gh run view "$RELEASE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --json workflowName,headSha,event,status,conclusion,headBranch > release-run.json
+          revision="$(git rev-parse HEAD)"
+          [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
+          git fetch origin main --quiet
+          git merge-base --is-ancestor HEAD origin/main
+          python scripts/verify-release-run.py --record release-run.json --tag "$RELEASE_TAG" --revision "$revision"
+          if [[ "$PUBLISH_REQUESTED" == "true" && "$WORKFLOW_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo "Container publication must be dispatched from the exact qualified release tag" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Download exact release artifacts from that workflow run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudattack-qualified-release
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: dist
+
+      - name: Verify the exact downloaded release candidate
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
+
+      - name: Extract the verified Linux engine executable
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          python scripts/extract-release-binary.py \
+            --archive "dist/cloudattack_${RELEASE_VERSION}_linux_${TARGET_ARCH}.tar.gz" \
+            --output "container/cloudattack"
+          install -m 0555 container/cloudattack "container/cloudattack-${TARGET_ARCH}"
+          rm container/cloudattack
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the release binary into a minimal runtime image
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+        run: docker buildx build --platform "linux/${{ matrix.arch }}" --build-arg VERSION="$RELEASE_VERSION" --build-arg REVISION="$RELEASE_REVISION" --load --tag cloudattack:qualification .
+
+      - name: Run container behavior and privacy qualification
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+        run: bash scripts/qualify-container.sh cloudattack:qualification "$RELEASE_VERSION" "$RELEASE_REVISION"
+
+      - name: Generate platform-specific image SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: cloudattack:qualification
+          format: spdx-json
+          output-file: image-sbom-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Scan the qualified container image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: cloudattack:qualification
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+
+      - name: Save the tested image and bind it to its SBOM and source
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          expected_platform="linux/$TARGET_ARCH"
+          actual_platform="$(docker image inspect cloudattack:qualification --format '{{.Os}}/{{.Architecture}}')"
+          test "$actual_platform" = "$expected_platform"
+          image_ref="cloudattack:qualified-$TARGET_ARCH"
+          docker tag cloudattack:qualification "$image_ref"
+          image_id="$(docker image inspect "$image_ref" --format '{{.Id}}')"
+          image_archive="cloudattack-image-$TARGET_ARCH.tar"
+          sbom_file="image-sbom-$TARGET_ARCH.spdx.json"
+          docker save --output "$image_archive" "$image_ref"
+          cat > "container-image-$TARGET_ARCH.json" <<EOF
+          {
+            "schema_version": 1,
+            "release_tag": "$RELEASE_TAG",
+            "source_revision": "$RELEASE_REVISION",
+            "platform": "$expected_platform",
+            "image_reference": "$image_ref",
+            "image_id": "$image_id",
+            "image_archive": "$image_archive",
+            "image_archive_sha256": "$(sha256sum "$image_archive" | cut -d ' ' -f 1)",
+            "sbom_file": "$sbom_file",
+            "sbom_sha256": "$(sha256sum "$sbom_file" | cut -d ' ' -f 1)"
+          }
+          EOF
+
+      - name: Upload immutable qualified image and SBOM evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualified-container-${{ matrix.arch }}
+          path: |
+            cloudattack-image-${{ matrix.arch }}.tar
+            image-sbom-${{ matrix.arch }}.spdx.json
+            container-image-${{ matrix.arch }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: ${{ inputs.publish && github.ref == format('refs/tags/{0}', inputs.release-tag) }}
+    concurrency:
+      group: container-release-${{ inputs.release-tag }}
+      cancel-in-progress: false
+    needs: qualify
+    runs-on: ubuntu-latest
+    environment: community-release
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-tag }}
+          persist-credentials: false
+
+      - name: Download and validate the same qualified Community release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$ ]]
+          version="${RELEASE_TAG#v}"
+          [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
+          git fetch origin main --quiet
+          git merge-base --is-ancestor HEAD origin/main
+          revision="$(git rev-parse HEAD)"
+          mkdir -p dist container
+          mkdir -p candidate-dist
+          gh run view "${{ inputs.release-run-id }}" --repo "$GITHUB_REPOSITORY" \
+            --json workflowName,headSha,event,status,conclusion,headBranch > candidate-release-run.json
+          python scripts/verify-release-run.py --record candidate-release-run.json \
+            --tag "$RELEASE_TAG" --revision "$revision"
+          GH_TOKEN="$GH_TOKEN" gh run download "${{ inputs.release-run-id }}" \
+            --repo "$GITHUB_REPOSITORY" --name cloudattack-qualified-release \
+            --dir candidate-dist
+          gh release download "$RELEASE_TAG" --pattern 'cloudattack_*' --pattern checksums.txt --pattern release-manifest.json --pattern compatibility.json --pattern qualification-results.json --pattern CHANGELOG.md --pattern README.md --pattern LICENSE --pattern THIRD_PARTY_NOTICES.md --pattern installation.md --pattern offline-install.md --pattern verification.md --dir dist
+          python scripts/verify-release.py --dist dist --version "$version" --revision "$revision" --require-qualified
+          python scripts/verify-release.py --dist candidate-dist --version "$version" --revision "$revision" --require-qualified
+          cmp candidate-dist/release-manifest.json dist/release-manifest.json
+          cmp candidate-dist/checksums.txt dist/checksums.txt
+          for arch in amd64 arm64; do
+            gh attestation verify "dist/cloudattack_${version}_linux_${arch}.tar.gz" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$RELEASE_TAG"
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Download the exact images that passed qualification
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qualified-container-*
+          path: container-images
+          merge-multiple: true
+
+      - name: Verify and load the exact qualified images
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/verify-container-artifacts.py \
+            --directory container-images \
+            --tag "${{ inputs.release-tag }}" \
+            --revision "${{ steps.release.outputs.revision }}"
+          for arch in amd64 arm64; do
+            docker load --input "container-images/cloudattack-image-$arch.tar"
+            expected_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["image_id"])' "container-images/container-image-$arch.json")"
+            actual_id="$(docker image inspect "cloudattack:qualified-$arch" --format '{{.Id}}')"
+            test "$actual_id" = "$expected_id"
+          done
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish the same qualified images and assemble multi-platform references
+        id: image
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          ghcr_ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community"
+          dockerhub_ref="docker.io/${DOCKERHUB_USERNAME}/cloudattack-community"
+          for ref in "$ghcr_ref:$RELEASE_TAG" "$dockerhub_ref:$RELEASE_TAG" \
+            "$ghcr_ref:$RELEASE_TAG-amd64" "$ghcr_ref:$RELEASE_TAG-arm64" \
+            "$dockerhub_ref:$RELEASE_TAG-amd64" "$dockerhub_ref:$RELEASE_TAG-arm64"; do
+            if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+              echo "Refusing to overwrite existing immutable container tag $ref" >&2
+              exit 1
+            fi
+          done
+          for arch in amd64 arm64; do
+            docker tag "cloudattack:qualified-$arch" "$ghcr_ref:$RELEASE_TAG-$arch"
+            docker tag "cloudattack:qualified-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"
+            docker push "$ghcr_ref:$RELEASE_TAG-$arch"
+            docker push "$dockerhub_ref:$RELEASE_TAG-$arch"
+            expected_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["image_id"])' "container-images/container-image-$arch.json")"
+            for ref in "$ghcr_ref:$RELEASE_TAG-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"; do
+              remote_config="$(docker buildx imagetools inspect --raw "$ref" | python -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')"
+              test "$remote_config" = "$expected_id"
+            done
+          done
+          docker buildx imagetools create --tag "$ghcr_ref:$RELEASE_TAG" \
+            "$ghcr_ref:$RELEASE_TAG-amd64" "$ghcr_ref:$RELEASE_TAG-arm64"
+          docker buildx imagetools create --tag "$dockerhub_ref:$RELEASE_TAG" \
+            "$dockerhub_ref:$RELEASE_TAG-amd64" "$dockerhub_ref:$RELEASE_TAG-arm64"
+          ghcr_digest="sha256:$(docker buildx imagetools inspect --raw "$ghcr_ref:$RELEASE_TAG" | sha256sum | cut -d ' ' -f 1)"
+          dockerhub_digest="sha256:$(docker buildx imagetools inspect --raw "$dockerhub_ref:$RELEASE_TAG" | sha256sum | cut -d ' ' -f 1)"
+          echo "ghcr-digest=$ghcr_digest" >> "$GITHUB_OUTPUT"
+          echo "dockerhub-digest=$dockerhub_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Sign both registry references by image digest
+        env:
+          GHCR_DIGEST: ${{ steps.image.outputs.ghcr-digest }}
+          DOCKERHUB_DIGEST: ${{ steps.image.outputs.dockerhub-digest }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+          WORKFLOW_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/container.yml@refs/tags/${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          ghcr_ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community"
+          dockerhub_ref="docker.io/${DOCKERHUB_USERNAME}/cloudattack-community"
+          cosign sign --yes "${ghcr_ref}@${GHCR_DIGEST}"
+          cosign sign --yes "${dockerhub_ref}@${DOCKERHUB_DIGEST}"
+          cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$WORKFLOW_IDENTITY" \
+            "${ghcr_ref}@${GHCR_DIGEST}"
+          cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$WORKFLOW_IDENTITY" \
+            "${dockerhub_ref}@${DOCKERHUB_DIGEST}"
+
+      - name: Attest GHCR image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/cloudattack-community
+          subject-digest: ${{ steps.image.outputs.ghcr-digest }}
+          push-to-registry: true
+
+      - name: Verify the published image provenance
+        env:
+          GHCR_REF: ghcr.io/${{ github.repository_owner }}/cloudattack-community
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify "oci://$GHCR_REF:$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/container.yml" --source-ref "refs/tags/$RELEASE_TAG"
+
+      - name: Attach container digest and SBOM to the qualified GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          GHCR_DIGEST: ${{ steps.image.outputs.ghcr-digest }}
+          DOCKERHUB_DIGEST: ${{ steps.image.outputs.dockerhub-digest }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_VERSION: ${{ inputs.release-tag }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          set -euo pipefail
+          cd container-images
+          amd64_sbom="image-sbom-amd64.spdx.json"
+          arm64_sbom="image-sbom-arm64.spdx.json"
+          amd64_sbom_digest="$(sha256sum "$amd64_sbom" | cut -d ' ' -f 1)"
+          arm64_sbom_digest="$(sha256sum "$arm64_sbom" | cut -d ' ' -f 1)"
+          cat > container-release-manifest.json <<EOF
+          {
+            "schema_version": 1,
+            "release_tag": "${RELEASE_VERSION}",
+            "source_revision": "${RELEASE_REVISION}",
+            "platforms": ["linux/amd64", "linux/arm64"],
+            "registries": [
+              "ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community",
+              "docker.io/${DOCKERHUB_USERNAME}/cloudattack-community"
+            ],
+            "registry_digests": {
+              "ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community": "${GHCR_DIGEST}",
+              "docker.io/${DOCKERHUB_USERNAME}/cloudattack-community": "${DOCKERHUB_DIGEST}"
+            },
+            "image_sboms": [
+              {"platform": "linux/amd64", "file": "${amd64_sbom}", "sha256": "${amd64_sbom_digest}"},
+              {"platform": "linux/arm64", "file": "${arm64_sbom}", "sha256": "${arm64_sbom_digest}"}
+            ],
+            "license": "CloudAttack Community License 1.0",
+            "license_file": "LICENSE",
+            "third_party_notices": "THIRD_PARTY_NOTICES.md",
+            "third_party_notices_sha256": "$(sha256sum ../dist/THIRD_PARTY_NOTICES.md | cut -d ' ' -f 1)"
+          }
+          EOF
+          sha256sum "$amd64_sbom" "$arm64_sbom" container-release-manifest.json > container-checksums.txt
+          gh release upload "$RELEASE_TAG" \
+            "$amd64_sbom" "$arm64_sbom" container-release-manifest.json container-checksums.txt

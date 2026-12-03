@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"cloudattack-community/internal/models"
+	"cloudattack-community/internal/rules"
 )
 
 const findingIdentityVersion = "cloudattack-finding-v1"
@@ -22,6 +23,11 @@ func AssignFindingIdentities(findings []models.Finding, plan models.TerraformPla
 	counts := map[string]int{}
 	encoded := make([]string, len(findings))
 	for i, finding := range findings {
+		if version, ok := rules.Version(finding.RuleID); ok {
+			findings[i].RuleVersion = version
+		} else if findings[i].RuleVersion == "" {
+			findings[i].RuleVersion = "1"
+		}
 		role, roleAmbiguous := canonicalIdentityAddress(finding.RoleAddress, plan)
 		resource, resourceAmbiguous := canonicalIdentityAddress(finding.ResourceAddress, plan)
 		if role == "" {

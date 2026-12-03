@@ -7,11 +7,15 @@ import (
 	"strings"
 
 	"cloudattack-community/internal/models"
+	"cloudattack-community/internal/safeio"
 )
 
 // ParseIAM parses the output of `aws iam get-account-authorization-details` and
 // returns a slice of models.Role representing roles, their inline policies and trust principals.
 func ParseIAM(data []byte) ([]models.Role, error) {
+	if err := safeio.ValidateJSON(data); err != nil {
+		return nil, fmt.Errorf("invalid IAM JSON: %w", err)
+	}
 	var raw interface{}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
@@ -283,9 +287,9 @@ func parseStatements(value interface{}, trust bool) ([]models.Policy, error) {
 			return nil, fmt.Errorf("Statement[%d] must be an object", i)
 		}
 		policy := models.Policy{
-			Effect:    statement["Effect"].(string),
-			Actions:   toStringSlice(statement["Action"]),
-			Resources: toStringSlice(statement["Resource"]),
+			Effect:         statement["Effect"].(string),
+			Actions:        toStringSlice(statement["Action"]),
+			Resources:      toStringSlice(statement["Resource"]),
 			StatementIndex: i,
 		}
 		if rawCondition, exists := statement["Condition"]; exists {

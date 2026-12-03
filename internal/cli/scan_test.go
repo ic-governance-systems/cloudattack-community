@@ -124,7 +124,7 @@ func TestTerraformDataSourceReadAndFailureExitCodes(t *testing.T) {
 	if len(report.Findings) != 0 {
 		t.Fatalf("data-source reads are outside managed IAM attribution, got findings %#v", report.Findings)
 	}
-	if report.SchemaVersion != "1.1" || report.Provenance == nil || report.Provenance.ScanID == "" || report.Provenance.Input.ContentDigest == "" {
+	if report.SchemaVersion != "1.2" || report.Provenance == nil || report.Provenance.ScanID == "" || report.Provenance.Input.ContentDigest == "" {
 		t.Fatalf("data-source handling must preserve the JSON/provenance contract: %#v", report)
 	}
 
@@ -300,8 +300,8 @@ func TestScanJSONOutputContract(t *testing.T) {
 	if err := json.Unmarshal([]byte(output), &report); err != nil {
 		t.Fatalf("parse JSON output: %v\n%s", err, output)
 	}
-	if report.SchemaVersion != "1.1" {
-		t.Fatalf("expected schema version 1.1, got %q", report.SchemaVersion)
+	if report.SchemaVersion != "1.2" {
+		t.Fatalf("expected schema version 1.2, got %q", report.SchemaVersion)
 	}
 	if report.Tool.Name != "cloudattack" || report.Tool.Edition != "community" || report.Tool.Version != Version {
 		t.Fatalf("unexpected tool metadata: %#v", report.Tool)

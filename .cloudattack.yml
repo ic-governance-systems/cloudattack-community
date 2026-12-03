@@ -1,0 +1,19 @@
+version: 1
+
+gate:
+  mode: report-only
+  minimum_severity: HIGH
+  incomplete_analysis: block
+
+baseline:
+  enabled: false
+  path: .cloudattack-baseline.json
+
+exceptions:
+  enabled: false
+  require_reason: true
+  require_expiry: true
+
+privacy:
+  telemetry: false
+  redact_sensitive_values: true

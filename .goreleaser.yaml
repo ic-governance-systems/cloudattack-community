@@ -1,0 +1,61 @@
+version: 2
+project_name: cloudattack
+
+before:
+  hooks:
+    - go mod tidy -diff
+
+builds:
+  - id: cloudattack
+    main: ./cmd/cloudattack
+    binary: cloudattack
+    env:
+      - CGO_ENABLED=0
+    targets:
+      - linux_amd64_v1
+      - linux_arm64
+      - windows_amd64_v1
+      - darwin_amd64_v1
+      - darwin_arm64
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w -X cloudattack-community/internal/version.Current={{ .Version }} -X cloudattack-community/internal/version.Revision={{ .Commit }} -X cloudattack-community/internal/version.BuildDate={{ .CommitDate }}
+
+archives:
+  - id: community
+    ids:
+      - cloudattack
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
+      - README.md
+      - docs/installation.md
+      - docs/offline-install.md
+      - docs/verification.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+sboms:
+  - id: archive-sbom
+    artifacts: archive
+    documents:
+      - "${artifact}.sbom.spdx.json"
+    cmd: syft
+    args:
+      - "$artifact"
+      - --output
+      - "spdx-json=$document"
+
+changelog:
+  sort: asc

@@ -6,13 +6,51 @@ inputs:
     description: Path to an existing Terraform plan JSON file produced by terraform show -json
     required: true
   fail-on:
-    description: Finding severity threshold that causes the action to exit with failure
+    description: Optional backward-compatible threshold. Without repository config, defaults to all-mode at high severity
     required: false
-    default: high
+  mode:
+    description: Security gate mode (report-only, new-or-changed, or all)
+    required: false
+  minimum-severity:
+    description: Minimum blocking severity (low, medium, high, or critical)
+    required: false
+  incomplete-analysis:
+    description: Whether incomplete analysis blocks or is reported (block or report)
+    required: false
+  evaluation-time:
+    description: Explicit RFC3339 evaluation time for reproducible reports and exception expiry
+    required: false
+  config:
+    description: Optional versioned repository configuration file
+    required: false
+  baseline:
+    description: Optional compatible baseline JSON file
+    required: false
+  exceptions:
+    description: Optional finding-scoped exceptions JSON file
+    required: false
   format:
     description: Report format written to the workspace (text, json, or sarif)
     required: false
     default: sarif
+  engine-version:
+    description: Exact released engine version; when omitted, the Action builds from source
+    required: false
+  engine-sha256:
+    description: Required SHA-256 for the versioned release archive
+    required: false
+  engine-binary-path:
+    description: Path to a staged CLI executable; requires engine-version, engine-binary-sha256, and engine-revision
+    required: false
+  engine-binary-sha256:
+    description: SHA-256 of the staged CLI executable
+    required: false
+  engine-revision:
+    description: Exact 40-character source revision expected from a staged CLI executable
+    required: false
+  redact-sensitive:
+    description: Redact identity-bearing values in the generated report
+    required: false
   scan-id:
     description: Optional caller-supplied identifier for this scan execution
     required: false
@@ -40,10 +78,109 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Build CloudAttack CLI
+    - name: Validate engine selection
       shell: bash
+      env:
+        ENGINE_VERSION: ${{ inputs.engine-version }}
+        ENGINE_SHA256: ${{ inputs.engine-sha256 }}
+        ENGINE_BINARY_PATH: ${{ inputs.engine-binary-path }}
+        ENGINE_BINARY_SHA256: ${{ inputs.engine-binary-sha256 }}
+        ENGINE_REVISION: ${{ inputs.engine-revision }}
       run: |
         set -euo pipefail
+        if [[ -z "$ENGINE_VERSION" ]]; then
+          [[ -z "$ENGINE_SHA256" && -z "$ENGINE_BINARY_PATH" && -z "$ENGINE_BINARY_SHA256" && -z "$ENGINE_REVISION" ]] || {
+            echo "engine hash and revision inputs require an engine version" >&2
+            exit 2
+          }
+          exit 0
+        fi
+        [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || {
+          echo "engine-version must be an exact semantic version without a v prefix" >&2
+          exit 2
+        }
+        if [[ -n "$ENGINE_BINARY_PATH" ]]; then
+          [[ -z "$ENGINE_SHA256" && "$ENGINE_BINARY_SHA256" =~ ^[0-9a-f]{64}$ && "$ENGINE_REVISION" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "a staged engine requires only its SHA-256 and exact source revision" >&2
+            exit 2
+          }
+        else
+          [[ "$ENGINE_SHA256" =~ ^[A-Fa-f0-9]{64}$ && -z "$ENGINE_BINARY_SHA256" && -z "$ENGINE_REVISION" ]] || {
+            echo "a released engine requires its archive SHA-256 and no staged-binary metadata" >&2
+            exit 2
+          }
+        fi
+
+    - name: Install released CloudAttack CLI
+      if: ${{ inputs.engine-version != '' && inputs.engine-binary-path == '' }}
+      shell: bash
+      env:
+        ENGINE_VERSION: ${{ inputs.engine-version }}
+        ENGINE_SHA256: ${{ inputs.engine-sha256 }}
+      run: |
+        set -euo pipefail
+        case "$(uname -s):$(uname -m)" in
+          Linux:x86_64) os=linux; arch=amd64 ;;
+          Linux:aarch64|Linux:arm64) os=linux; arch=arm64 ;;
+          *) echo "This composite Action currently supports Linux runners only" >&2; exit 2 ;;
+        esac
+        work_dir="$(mktemp -d "$RUNNER_TEMP/cloudattack-install.XXXXXX")"
+        trap 'rm -rf -- "$work_dir"' EXIT
+        archive="cloudattack_${ENGINE_VERSION}_${os}_${arch}.tar.gz"
+        url="https://github.com/ic-governance-systems/cloudattack-community/releases/download/v${ENGINE_VERSION}/${archive}"
+        curl --fail --location --silent --show-error "$url" --output "$work_dir/$archive"
+        printf '%s  %s\n' "$ENGINE_SHA256" "$work_dir/$archive" | sha256sum --check --status
+        python3 "$GITHUB_ACTION_PATH/scripts/extract-release-binary.py" \
+          --archive "$work_dir/$archive" --output "$work_dir/cloudattack" --name cloudattack
+        install -m 0755 "$work_dir/cloudattack" "$RUNNER_TEMP/cloudattack-community"
+
+    - name: Install verified staged CloudAttack CLI
+      if: ${{ inputs.engine-version != '' && inputs.engine-binary-path != '' }}
+      shell: bash
+      env:
+        ENGINE_VERSION: ${{ inputs.engine-version }}
+        ENGINE_BINARY_PATH: ${{ inputs.engine-binary-path }}
+        ENGINE_BINARY_SHA256: ${{ inputs.engine-binary-sha256 }}
+        ENGINE_REVISION: ${{ inputs.engine-revision }}
+      run: |
+        set -euo pipefail
+        [[ -f "$ENGINE_BINARY_PATH" && ! -L "$ENGINE_BINARY_PATH" ]] || {
+          echo "staged CloudAttack executable is missing or is not a regular file" >&2
+          exit 2
+        }
+        actual_sha256="$(sha256sum -- "$ENGINE_BINARY_PATH" | cut -d ' ' -f 1)"
+        [[ "$actual_sha256" == "$ENGINE_BINARY_SHA256" ]] || {
+          echo "staged CloudAttack executable SHA-256 mismatch" >&2
+          exit 2
+        }
+        version_output="$("$ENGINE_BINARY_PATH" version)"
+        expected_prefix="cloudattack version $ENGINE_VERSION (revision $ENGINE_REVISION, built "
+        [[ "$version_output" == "$expected_prefix"* && "${version_output: -1}" == ")" ]] || {
+          echo "staged CloudAttack executable version or source revision mismatch" >&2
+          exit 2
+        }
+        build_metadata="${version_output#"$expected_prefix"}"
+        build_metadata="${build_metadata%)}"
+        [[ -n "$build_metadata" && "$build_metadata" != *$'\n'* && "$build_metadata" != *')'* ]] || {
+          echo "staged CloudAttack executable version output is malformed" >&2
+          exit 2
+        }
+        install -m 0755 -- "$ENGINE_BINARY_PATH" "$RUNNER_TEMP/cloudattack-community"
+
+    - name: Set up Go for source-build compatibility
+      if: ${{ inputs.engine-version == '' && inputs.engine-binary-path == '' }}
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.26.11"
+
+    - name: Build CloudAttack CLI from source
+      if: ${{ inputs.engine-version == '' && inputs.engine-binary-path == '' }}
+      shell: bash
+      env:
+        ENGINE_SHA256: ${{ inputs.engine-sha256 }}
+      run: |
+        set -euo pipefail
+        [[ -z "$ENGINE_SHA256" ]] || { echo "engine-sha256 requires engine-version" >&2; exit 2; }
         cd "$GITHUB_ACTION_PATH"
         go build -trimpath -o "$RUNNER_TEMP/cloudattack-community" ./cmd/cloudattack
 
@@ -53,7 +190,15 @@ runs:
       env:
         PLAN_PATH: ${{ inputs.terraform-plan }}
         FAIL_ON: ${{ inputs.fail-on }}
+        MODE: ${{ inputs.mode }}
+        MINIMUM_SEVERITY: ${{ inputs.minimum-severity }}
+        INCOMPLETE_ANALYSIS: ${{ inputs.incomplete-analysis }}
+        EVALUATION_TIME: ${{ inputs.evaluation-time }}
+        CONFIG_PATH: ${{ inputs.config }}
+        BASELINE_PATH: ${{ inputs.baseline }}
+        EXCEPTIONS_PATH: ${{ inputs.exceptions }}
         FORMAT: ${{ inputs.format }}
+        REDACT_SENSITIVE: ${{ inputs.redact-sensitive }}
         SCAN_ID: ${{ inputs.scan-id }}
         REPOSITORY: ${{ inputs.repository }}
         COMMIT_SHA: ${{ inputs.commit-sha }}
@@ -65,22 +210,39 @@ runs:
           text)  report_file="$GITHUB_WORKSPACE/cloudattack.txt" ;;
           json)  report_file="$GITHUB_WORKSPACE/cloudattack.json" ;;
           sarif) report_file="$GITHUB_WORKSPACE/cloudattack.sarif" ;;
-          *)     report_file="$GITHUB_WORKSPACE/cloudattack.invalid" ;;
+          *)     echo "unsupported report format" >&2; exit 2 ;;
         esac
 
+        cloudattack_args=(scan --terraform-plan "$PLAN_PATH" --format "$FORMAT" --output "$report_file")
+        [[ -z "$FAIL_ON" ]] || cloudattack_args+=(--fail-on "$FAIL_ON")
+        [[ -z "$MODE" ]] || cloudattack_args+=(--mode "$MODE")
+        [[ -z "$MINIMUM_SEVERITY" ]] || cloudattack_args+=(--minimum-severity "$MINIMUM_SEVERITY")
+        [[ -z "$INCOMPLETE_ANALYSIS" ]] || cloudattack_args+=(--incomplete-analysis "$INCOMPLETE_ANALYSIS")
+        [[ -z "$EVALUATION_TIME" ]] || cloudattack_args+=(--evaluation-time "$EVALUATION_TIME")
+        [[ -z "$REDACT_SENSITIVE" ]] || cloudattack_args+=(--redact-sensitive="$REDACT_SENSITIVE")
+        [[ -z "$CONFIG_PATH" ]] || cloudattack_args+=(--config "$CONFIG_PATH")
+        [[ -z "$BASELINE_PATH" ]] || cloudattack_args+=(--baseline "$BASELINE_PATH")
+        [[ -z "$EXCEPTIONS_PATH" ]] || cloudattack_args+=(--exceptions "$EXCEPTIONS_PATH")
+        [[ -z "$SCAN_ID" ]] || cloudattack_args+=(--scan-id "$SCAN_ID")
+        [[ -z "$REPOSITORY" ]] || cloudattack_args+=(--repository "$REPOSITORY")
+        [[ -z "$COMMIT_SHA" ]] || cloudattack_args+=(--commit-sha "$COMMIT_SHA")
+        [[ -z "$GIT_REF" ]] || cloudattack_args+=(--git-ref "$GIT_REF")
+        [[ -z "$PULL_REQUEST" ]] || cloudattack_args+=(--pull-request "$PULL_REQUEST")
+
+        if [[ -z "$CONFIG_PATH" && ! -f "$GITHUB_WORKSPACE/.cloudattack.yml" ]]; then
+          [[ -n "$MODE" || -n "$FAIL_ON" ]] || cloudattack_args+=(--mode all)
+          [[ -n "$REDACT_SENSITIVE" ]] || cloudattack_args+=(--redact-sensitive=true)
+        fi
+
         set +e
-        provenance_args=()
-        [[ -n "$SCAN_ID" ]] && provenance_args+=(--scan-id "$SCAN_ID")
-        [[ -n "$REPOSITORY" ]] && provenance_args+=(--repository "$REPOSITORY")
-        [[ -n "$COMMIT_SHA" ]] && provenance_args+=(--commit-sha "$COMMIT_SHA")
-        [[ -n "$GIT_REF" ]] && provenance_args+=(--git-ref "$GIT_REF")
-        [[ -n "$PULL_REQUEST" ]] && provenance_args+=(--pull-request "$PULL_REQUEST")
-        "$RUNNER_TEMP/cloudattack-community" scan \
-          --terraform-plan "$PLAN_PATH" \
-          --format "$FORMAT" \
-          --fail-on "$FAIL_ON" \
-          "${provenance_args[@]}" > "$report_file"
+        "$RUNNER_TEMP/cloudattack-community" "${cloudattack_args[@]}"
         status=$?
+        set -e
         echo "report_file=$report_file" >> "$GITHUB_OUTPUT"
         echo "exit_code=$status" >> "$GITHUB_OUTPUT"
         exit "$status"
+
+    - name: Remove temporary CloudAttack executable
+      if: always()
+      shell: bash
+      run: rm -f -- "$RUNNER_TEMP/cloudattack-community"

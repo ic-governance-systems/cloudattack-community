@@ -39,6 +39,7 @@ func DetectPassRole(roles []models.Role) []models.Finding {
 					IdentitySubject:  resource,
 					IdentityPolicy:   policy.Address,
 					Evidence: models.FindingEvidence{
+						Provider:      "aws",
 						RoleReference: role.Name, PolicyReference: policy.Address,
 						ActionPatterns: append([]string{}, policy.Actions...), ResourcePatterns: []string{resource},
 						ConditionPresent: len(policy.Condition) > 0,
@@ -139,6 +140,7 @@ func DetectAssumeRole(roles []models.Role) []models.Finding {
 						finding.IdentitySubject = principal.Type + ":" + value
 						finding.IdentityPolicy = statement.Address
 						finding.Evidence = models.FindingEvidence{
+							Provider:      "aws",
 							RoleReference: role.Name, PolicyReference: statement.Address,
 							PrincipalReferences: []string{principal.Type + ":" + value},
 							ActionPatterns:      append([]string{}, statement.Actions...), ConditionPresent: len(statement.Condition) > 0,

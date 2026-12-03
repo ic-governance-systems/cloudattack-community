@@ -1,0 +1,737 @@
+name: Release qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Existing semantic version tag to qualify (for example v1.1.0-rc.1)
+        required: true
+        type: string
+      publish:
+        description: Promote a prior fully qualified candidate run as a public release
+        required: true
+        default: false
+        type: boolean
+      candidate-run-id:
+        description: Successful publish=false qualification run ID; required when publish is true
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.validate-tag.outputs.tag }}
+      version: ${{ steps.validate-tag.outputs.version }}
+      revision: ${{ steps.validate-tag.outputs.revision }}
+    steps:
+      - name: Check out selected release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-tag }}
+          fetch-depth: 0
+
+      - name: Validate immutable release input
+        id: validate-tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$ ]]
+          if [[ "$WORKFLOW_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo "Release qualification must be dispatched from the exact candidate tag" >&2
+            exit 1
+          fi
+          git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"
+          [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
+          git fetch origin main --quiet
+          git merge-base --is-ancestor HEAD origin/main
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify modules and run the full regression suite
+        run: |
+          go mod verify
+          go vet ./...
+          go test -count=1 ./...
+          go test -race -count=1 ./...
+          python -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Run Go vulnerability and static security checks
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 -severity high -confidence medium ./...
+
+      - name: Run repository secret scan
+        run: >-
+          docker run --rm
+          -v "$GITHUB_WORKSPACE:/repo:ro"
+          -w /repo
+          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+          git --redact --exit-code 1 --log-opts="--all" /repo
+
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
+
+      - name: Add Syft to PATH
+        shell: bash
+        env:
+          SYFT_COMMAND: ${{ steps.syft.outputs.cmd }}
+        run: echo "$(dirname "$SYFT_COMMAND")" >> "$GITHUB_PATH"
+
+      - name: Build versioned release archives and SBOMs
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.3
+          args: release --clean --skip=publish
+
+      - name: Package docs and produce checksums, manifests, and changelog
+        env:
+          RELEASE_VERSION: ${{ steps.validate-tag.outputs.version }}
+          RELEASE_REVISION: ${{ steps.validate-tag.outputs.revision }}
+          RELEASE_TAG: ${{ steps.validate-tag.outputs.tag }}
+        run: |
+          python scripts/prepare-release.py \
+            --dist dist \
+            --version "$RELEASE_VERSION" \
+            --revision "$RELEASE_REVISION" \
+            --tag "$RELEASE_TAG"
+
+      - name: Verify release archive checksums and manifest
+        env:
+          RELEASE_VERSION: ${{ steps.validate-tag.outputs.version }}
+          RELEASE_REVISION: ${{ steps.validate-tag.outputs.revision }}
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
+
+      - name: Upload the single qualified release candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudattack-release-candidate
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  native-qualification:
+    if: ${{ !inputs.publish }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - platform: windows/amd64
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+          - platform: darwin/amd64
+            runner: macos-15-intel
+            goos: darwin
+            goarch: amd64
+          - platform: darwin/arm64
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out matching source for synthetic fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify checked out source revision
+        env:
+          EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+
+      - name: Download the same release candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudattack-release-candidate
+          path: dist
+
+      - name: Verify and execute the packaged binary natively
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REVISION: ${{ needs.build.outputs.revision }}
+          PLATFORM_OS: ${{ matrix.goos }}
+          PLATFORM_ARCH: ${{ matrix.goarch }}
+          QUALIFICATION_FILE: qualification-${{ matrix.goos }}-${{ matrix.goarch }}.json
+        run: python scripts/qualify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --os "$PLATFORM_OS" --arch "$PLATFORM_ARCH" --output "$QUALIFICATION_FILE"
+
+      - name: Upload sanitised platform qualification result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: qualification-${{ matrix.goos }}-${{ matrix.goarch }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  collect-qualification:
+    if: ${{ !inputs.publish }}
+    needs:
+      - build
+      - native-qualification
+      - action-qualification
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify checked out source revision
+        env:
+          EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+
+      - name: Download qualified release candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudattack-release-candidate
+          path: dist
+
+      - name: Download platform evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qualification-*
+          path: qualification
+          merge-multiple: true
+
+      - name: Download GitHub Action qualification evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: action-qualification
+          path: qualification-action
+
+      - name: Add complete sanitised qualification record
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REVISION: ${{ needs.build.outputs.revision }}
+        run: python scripts/collect-qualification.py --dist dist --evidence qualification --action-evidence qualification-action/action-qualification.json --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
+
+      - name: Verify the final release asset set
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REVISION: ${{ needs.build.outputs.revision }}
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
+
+      - name: Upload the fully qualified release candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudattack-qualified-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  action-qualification:
+    if: ${{ !inputs.publish }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the Action at the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          persist-credentials: false
+
+      - name: Download the exact release candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudattack-release-candidate
+          path: dist
+
+      - name: Verify and stage the Linux AMD64 release executable
+        id: engine
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REVISION: ${{ needs.build.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
+          binary="$RUNNER_TEMP/cloudattack-candidate"
+          python scripts/extract-release-binary.py \
+            --archive "dist/cloudattack_${RELEASE_VERSION}_linux_amd64.tar.gz" \
+            --output "$binary"
+          echo "path=$binary" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$binary" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          work="$RUNNER_TEMP/cloudattack-action-qualification"
+          install -d -m 0700 "$work"
+          "$binary" scan --terraform-plan internal/input/testdata/findings.json \
+            --mode report-only --format json --redact-sensitive=false \
+            --evaluation-time 2026-01-01T00:00:00Z --scan-id action-baseline \
+            --output "$work/baseline-source.json"
+          "$binary" baseline create --from-report "$work/baseline-source.json" \
+            --output "$work/baseline.json"
+          python - "$work/baseline.json" "$work/exceptions.json" "$work/expired-exceptions.json" <<'PY'
+          import json, sys
+          baseline = json.load(open(sys.argv[1], encoding="utf-8"))
+          findings = baseline["findings"]
+          if not findings or any(not item.get("finding_id") for item in findings):
+              raise SystemExit("the staged executable did not produce stable baseline identities")
+          future = {"version": 1, "exceptions": [{"finding_id": item["finding_id"], "reason": "Synthetic release qualification exception.", "expires_at": "2099-01-01T00:00:00Z"} for item in findings]}
+          expired = {"version": 1, "exceptions": [{"finding_id": item["finding_id"], "reason": "Synthetic expired qualification exception.", "expires_at": "2025-01-01T00:00:00Z"} for item in findings]}
+          for path, value in ((sys.argv[2], future), (sys.argv[3], expired)):
+              with open(path, "w", encoding="utf-8", newline="\n") as output:
+                  json.dump(value, output, indent=2, sort_keys=True)
+                  output.write("\n")
+          PY
+          echo "work=$work" >> "$GITHUB_OUTPUT"
+
+      - name: Exercise the staged binary through the GitHub Action (safe input)
+        id: safe
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/safe-role.json
+          mode: all
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify the Action pass report
+        env:
+          EXIT_CODE: ${{ steps.safe.outputs.exit-code }}
+        run: |
+          test "$EXIT_CODE" = "0"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); assert r["gate"]["decision"] == "passed"'
+
+      - name: Exercise the staged binary through the GitHub Action (policy block)
+        id: blocked
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/findings.json
+          mode: all
+          minimum-severity: high
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify the Action blocking outcome
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.blocked.outputs.exit-code }}
+          STEP_OUTCOME: ${{ steps.blocked.outcome }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test "$EXIT_CODE" = "1"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); assert r["gate"]["decision"] == "blocked"'
+
+      - name: Exercise the staged binary through the GitHub Action (report only)
+        id: report-only
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/findings.json
+          mode: report-only
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify report-only status and finding visibility
+        env:
+          EXIT_CODE: ${{ steps.report-only.outputs.exit-code }}
+        run: |
+          test "$EXIT_CODE" = "0"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); text=json.dumps(r); assert r["schema_version"] == "1.2" and r["gate"]["decision"] == "passed" and r["findings"] and all(v not in text for v in ("open-role", "source-role", "external-role", "123456789012", "999999999999"))'
+
+      - name: Exercise baseline handling through the GitHub Action
+        id: baseline
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/findings.json
+          mode: new-or-changed
+          baseline: ${{ steps.engine.outputs.work }}/baseline.json
+          evaluation-time: 2026-01-01T00:00:00Z
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify the matching baseline is non-blocking
+        env:
+          EXIT_CODE: ${{ steps.baseline.outputs.exit-code }}
+        run: |
+          test "$EXIT_CODE" = "0"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); assert r["gate"]["decision"] == "passed" and r["findings"] and all(f["risk_impact"] == "unchanged" for f in r["findings"] if f.get("identity_status") == "stable")'
+
+      - name: Exercise exact finding exceptions through the GitHub Action
+        id: exception
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/findings.json
+          mode: all
+          exceptions: ${{ steps.engine.outputs.work }}/exceptions.json
+          evaluation-time: 2026-01-01T00:00:00Z
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify exact finding exceptions remain visible
+        env:
+          EXIT_CODE: ${{ steps.exception.outputs.exit-code }}
+        run: |
+          test "$EXIT_CODE" = "0"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); assert r["gate"]["decision"] == "passed" and r["findings"] and all(f["gate_outcome"] == "excepted" for f in r["findings"])'
+
+      - name: Exercise expired exception rejection through the GitHub Action
+        id: expired-exception
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/findings.json
+          mode: all
+          exceptions: ${{ steps.engine.outputs.work }}/expired-exceptions.json
+          evaluation-time: 2026-01-01T00:00:00Z
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+
+      - name: Verify expired exception is an execution error
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.expired-exception.outputs.exit-code }}
+          STEP_OUTCOME: ${{ steps.expired-exception.outcome }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test "$EXIT_CODE" = "2"
+
+      - name: Exercise incomplete analysis through the GitHub Action
+        id: incomplete
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/unknown-critical.json
+          mode: report-only
+          incomplete-analysis: block
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify incomplete analysis remains explicit
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.incomplete.outputs.exit-code }}
+          STEP_OUTCOME: ${{ steps.incomplete.outcome }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test "$EXIT_CODE" = "1"
+          python -c 'import json; r=json.load(open("cloudattack.json", encoding="utf-8")); assert r["analysis"]["status"] == "incomplete" and r["gate"]["decision"] == "blocked"'
+
+      - name: Exercise scanner error through the GitHub Action
+        id: scanner-error
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/malformed.json
+          mode: report-only
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+          redact-sensitive: true
+
+      - name: Verify scanner error status
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.scanner-error.outputs.exit-code }}
+          STEP_OUTCOME: ${{ steps.scanner-error.outcome }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test "$EXIT_CODE" = "2"
+
+      - name: Create malformed repository configuration
+        run: |
+          printf 'version: [\n' > invalid-cloudattack.yml
+
+      - name: Exercise invalid configuration through the GitHub Action
+        id: invalid-config
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/safe-role.json
+          config: invalid-cloudattack.yml
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: ${{ steps.engine.outputs.sha256 }}
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+
+      - name: Verify invalid configuration status
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.invalid-config.outputs.exit-code }}
+          STEP_OUTCOME: ${{ steps.invalid-config.outcome }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test "$EXIT_CODE" = "2"
+
+      - name: Exercise missing staged-binary rejection
+        id: missing-binary
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/safe-role.json
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ runner.temp }}/cloudattack-missing
+          engine-binary-sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+
+      - name: Verify missing staged-binary rejection
+        if: always()
+        env:
+          STEP_OUTCOME: ${{ steps.missing-binary.outcome }}
+          EXIT_CODE: ${{ steps.missing-binary.outputs.exit-code }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test -z "$EXIT_CODE"
+
+      - name: Exercise incompatible staged-binary rejection
+        id: incompatible-binary
+        continue-on-error: true
+        uses: ./
+        with:
+          terraform-plan: internal/input/testdata/safe-role.json
+          engine-version: ${{ needs.build.outputs.version }}
+          engine-binary-path: ${{ steps.engine.outputs.path }}
+          engine-binary-sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          engine-revision: ${{ needs.build.outputs.revision }}
+          format: json
+
+      - name: Verify incompatible staged-binary rejection
+        if: always()
+        env:
+          STEP_OUTCOME: ${{ steps.incompatible-binary.outcome }}
+          EXIT_CODE: ${{ steps.incompatible-binary.outputs.exit-code }}
+        run: |
+          test "$STEP_OUTCOME" = "failure"
+          test -z "$EXIT_CODE"
+
+      - name: Record Action qualification evidence
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REVISION: ${{ needs.build.outputs.revision }}
+        run: |
+          python - <<'PY'
+          import json, os
+          checks = {
+              "safe_input": "passed",
+              "policy_block": "passed",
+              "report_only": "passed",
+              "baseline": "passed",
+              "exception": "passed",
+              "expired_exception": "passed",
+              "incomplete_analysis": "passed",
+              "scanner_error": "passed",
+              "invalid_configuration": "passed",
+              "missing_binary_rejection": "passed",
+              "incompatible_binary_rejection": "passed",
+          }
+          with open("action-qualification.json", "w", encoding="utf-8", newline="\n") as output:
+              json.dump({"schema_version": 1, "integration": "github-action", "status": "passed", "engine_version": os.environ["RELEASE_VERSION"], "source_revision": os.environ["RELEASE_REVISION"], "checks": checks}, output, indent=2, sort_keys=True)
+              output.write("\n")
+          PY
+
+      - name: Upload sanitised GitHub Action qualification result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: action-qualification
+          path: action-qualification.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary Action baseline and exception data
+        if: always()
+        env:
+          QUALIFICATION_DIRECTORY: ${{ steps.engine.outputs.work }}
+        run: |
+          if [ -n "$QUALIFICATION_DIRECTORY" ]; then
+            rm -rf -- "$QUALIFICATION_DIRECTORY"
+          fi
+
+  publish:
+    if: ${{ inputs.publish }}
+    concurrency:
+      group: community-release-${{ inputs.release-tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    environment: community-release
+    outputs:
+      tag: ${{ steps.candidate.outputs.tag }}
+      version: ${{ steps.candidate.outputs.version }}
+      revision: ${{ steps.candidate.outputs.revision }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Check out the exact tagged release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the successful candidate run and reject retries
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate-run-id }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]{1,20}$ ]]
+          [[ "$WORKFLOW_REF" == "refs/tags/$RELEASE_TAG" ]]
+          [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
+          git fetch origin main --quiet
+          git merge-base --is-ancestor HEAD origin/main
+          revision="$(git rev-parse HEAD)"
+          gh run view "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --json workflowName,headSha,event,status,conclusion,headBranch > candidate-run.json
+          python scripts/verify-release-run.py --record candidate-run.json --tag "$RELEASE_TAG" --revision "$revision"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "A GitHub release for $RELEASE_TAG already exists; refusing to attest or overwrite it" >&2
+            exit 1
+          fi
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download the qualified release candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudattack-qualified-release
+          run-id: ${{ inputs.candidate-run-id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: dist
+
+      - name: Reverify candidate manifests and qualification evidence
+        env:
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          RELEASE_REVISION: ${{ steps.candidate.outputs.revision }}
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
+
+      - name: Refuse to create duplicate public attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            digest="$(sha256sum "$file" | cut -d ' ' -f 1)"
+            status="$(curl --silent --show-error --output "$RUNNER_TEMP/attestation-check.json" \
+              --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'X-GitHub-Api-Version: 2026-03-10' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/attestations/sha256:$digest")"
+            if [[ "$status" == "200" ]]; then
+              echo "A public attestation already exists for a candidate asset; refusing to create another" >&2
+              exit 1
+            fi
+            if [[ "$status" != "404" ]]; then
+              echo "Could not establish whether a public attestation already exists (HTTP $status)" >&2
+              exit 1
+            fi
+          done < <(find dist -type f -print0)
+
+      - name: Attest verified release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/**
+
+      - name: Create the GitHub release from qualified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          release_flags=(--verify-tag --title "CloudAttack Community $RELEASE_TAG" --notes-file dist/CHANGELOG.md)
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            dist/*.tar.gz dist/*.zip dist/*.sbom.spdx.json \
+            dist/checksums.txt dist/release-manifest.json \
+            dist/compatibility.json dist/qualification-results.json \
+            dist/CHANGELOG.md dist/README.md dist/LICENSE dist/installation.md \
+            dist/offline-install.md dist/verification.md dist/THIRD_PARTY_NOTICES.md \
+            "${release_flags[@]}"
+
+  update-major-alias:
+    if: ${{ needs.publish.result == 'success' && !contains(needs.publish.outputs.version, '-') }}
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Move the major-version Action alias after a stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
+          RELEASE_REVISION: ${{ needs.publish.outputs.revision }}
+        run: |
+          set -euo pipefail
+          major="${RELEASE_VERSION%%.*}"
+          alias="v$major"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$alias" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$alias" \
+              --field sha="$RELEASE_REVISION" --field force=true --silent
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              --field ref="refs/tags/$alias" --field sha="$RELEASE_REVISION" --silent
+          fi

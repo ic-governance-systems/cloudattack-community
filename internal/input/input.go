@@ -7,6 +7,7 @@ import (
 
 	"cloudattack-community/internal/detector"
 	"cloudattack-community/internal/models"
+	"cloudattack-community/internal/safeio"
 )
 
 const (
@@ -45,6 +46,9 @@ func parseTerraformPlan(data []byte) ([]models.Role, error) {
 // ParseTerraformPlan retains both Terraform comparison states and records
 // resource-level uncertainty instead of treating incomplete values as absent.
 func ParseTerraformPlan(data []byte) (models.TerraformPlan, error) {
+	if err := safeio.ValidateJSON(data); err != nil {
+		return models.TerraformPlan{}, fmt.Errorf("invalid Terraform plan JSON: %w", err)
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return models.TerraformPlan{}, fmt.Errorf("invalid Terraform plan JSON: %w", err)
@@ -370,6 +374,9 @@ func (b *terraformStateBuilder) resolveRole(reference string) (int, bool) {
 	roleName := reference
 	if strings.HasPrefix(reference, "arn:") {
 		roleName = detector.ExtractRoleNameFromARN(reference)
+		if separator := strings.LastIndex(roleName, "/"); separator >= 0 {
+			roleName = roleName[separator+1:]
+		}
 	}
 	indexes := b.rolesByName[roleName]
 	if len(indexes) != 1 {
@@ -773,18 +780,6 @@ func containsUnknownValue(value json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-func resolveRoleReference(reference string, roles map[string]int, addresses map[string]string) (string, bool) {
-	if _, ok := roles[reference]; ok {
-		return reference, true
-	}
-	if roleName, ok := addresses[reference]; ok {
-		return roleName, true
-	}
-	roleName := detector.ExtractRoleNameFromARN(reference)
-	_, ok := roles[roleName]
-	return roleName, ok
 }
 
 func extractAccountFromARN(arn string) string {

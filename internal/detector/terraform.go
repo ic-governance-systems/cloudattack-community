@@ -1,11 +1,13 @@
 package detector
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
 	"cloudattack-community/internal/models"
+	"cloudattack-community/internal/risk"
 )
 
 // RunTerraformAnalysis applies the same IAM rules to both plan states, then
@@ -128,8 +130,12 @@ func RunTerraformAnalysis(plan models.TerraformPlan) []models.Finding {
 		f.ChangeClassification = models.ChangeUnknown
 		if !ambiguousAfter[i] && !f.ChangeUncertain && completeFor(f, "before", plan) {
 			f.ChangeClassification = models.ChangeIntroduced
+			f.RiskImpact = models.RiskIntroduced
+			f.RiskImpactSummary = "The supported risk pattern is absent from known before state and present in planned after state."
 			f.ChangeSummary = "The supported risk pattern is absent from known before state and present in planned after state."
 		} else {
+			f.RiskImpact = models.RiskChangeUnknown
+			f.RiskImpactSummary = "Before-state context is incomplete or ambiguous."
 			f.ChangeSummary = "Before-state context is incomplete or uncertain; introduction cannot be established."
 		}
 		results = append(results, f)
@@ -141,8 +147,12 @@ func RunTerraformAnalysis(plan models.TerraformPlan) []models.Finding {
 		f.ChangeClassification = models.ChangeUnknown
 		if !ambiguousBefore[i] && !f.ChangeUncertain && completeFor(f, "after", plan) {
 			f.ChangeClassification = models.ChangeResolved
+			f.RiskImpact = models.RiskResolved
+			f.RiskImpactSummary = "The previously identified supported risk pattern is absent from known planned after state."
 			f.ChangeSummary = "The previously identified supported risk pattern is absent from known planned after state."
 		} else {
+			f.RiskImpact = models.RiskChangeUnknown
+			f.RiskImpactSummary = "After-state context is incomplete or ambiguous."
 			f.ChangeSummary = "After-state context is incomplete or uncertain; resolution cannot be established."
 		}
 		results = append(results, f)
@@ -155,7 +165,8 @@ func RunTerraformAnalysis(plan models.TerraformPlan) []models.Finding {
 			Impact:          "CloudAttack cannot establish whether supported IAM risk patterns are present or how they changed.",
 			ResourceAddress: uncertainty.Address, ChangeClassification: models.ChangeUnknown,
 			ChangeSummary: "Incomplete or unresolved Terraform IAM context prevents a reliable change classification.",
-			IdentityRole:  uncertainty.Address, IdentitySubject: uncertainty.Side + "|" + uncertainty.Reason,
+			RiskImpact:    models.RiskChangeUnknown, RiskImpactSummary: "Incomplete or unresolved Terraform IAM context prevents a reliable risk classification.",
+			IdentityRole: uncertainty.Address, IdentitySubject: uncertainty.Side + "|" + uncertainty.Reason,
 			Remediation: "Resolve the reported unknown or provide complete before and after Terraform plan context, then rerun the scan.",
 		})
 	}
@@ -178,7 +189,12 @@ func RunTerraformAnalysis(plan models.TerraformPlan) []models.Finding {
 		if results[i].RuleID != results[j].RuleID {
 			return results[i].RuleID < results[j].RuleID
 		}
-		return results[i].ChangeClassification < results[j].ChangeClassification
+		if results[i].ChangeClassification != results[j].ChangeClassification {
+			return results[i].ChangeClassification < results[j].ChangeClassification
+		}
+		left, _ := json.Marshal(results[i])
+		right, _ := json.Marshal(results[j])
+		return string(left) < string(right)
 	})
 	return results
 }
@@ -211,14 +227,19 @@ func classifyPair(before, after models.Finding, plan models.TerraformPlan) model
 	result.ChangeClassification = models.ChangeUnknown
 	if before.ChangeUncertain || after.ChangeUncertain || !completeFor(before, "before", plan) || !completeFor(after, "after", plan) {
 		result.ChangeSummary = "Relevant plan state or runtime condition context is incomplete; the change cannot be established."
+		result.RiskImpact = models.RiskChangeUnknown
+		result.RiskImpactSummary = "Relevant plan state or runtime condition context is incomplete."
 		return result
 	}
 	if before.ContextFingerprint == after.ContextFingerprint {
 		result.ChangeClassification = models.ChangeUnchanged
 		result.ChangeSummary = "The supported risk pattern and its analyzed IAM context are unchanged."
+		result.RiskImpact = models.RiskUnchanged
+		result.RiskImpactSummary = "Supported security facts and analyzed context are unchanged."
 	} else {
 		result.ChangeClassification = models.ChangeChanged
 		result.ChangeSummary = "The supported risk pattern persists with materially changed IAM context."
+		result.RiskImpact, result.RiskImpactSummary = risk.Compare(before, after)
 	}
 	return result
 }
