@@ -187,6 +187,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify checked out source revision
+        shell: bash
         env:
           EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
