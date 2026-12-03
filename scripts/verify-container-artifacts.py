@@ -152,7 +152,7 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
             }
             if not isinstance(labels, dict) or any(labels.get(key) != value for key, value in expected_labels.items()) or snapshot.get("user") != "65532:65532" or snapshot.get("entrypoint") != ["/cloudattack"]:
                 raise ValueError(f"{architecture} Docker {phase} runtime config labels or non-root identity is inconsistent")
-            if image_id_kind in ("manifest", "index") and snapshot.get("descriptor") != identity.get("docker_descriptor"):
+            if snapshot.get("descriptor") != identity.get("docker_descriptor"):
                 raise ValueError(f"{architecture} Docker {phase} descriptor identity is inconsistent")
         phase_values = list(phase_inspections.values())
         if any(

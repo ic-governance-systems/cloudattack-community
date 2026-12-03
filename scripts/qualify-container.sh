@@ -37,7 +37,7 @@ image = snapshot.get("image", {})
 config_digest = metadata.get("containerimage.config.digest")
 descriptor = metadata.get("containerimage.descriptor", {})
 descriptor_digest = descriptor.get("digest")
-allowed = [config_digest, descriptor_digest, image.get("id")]
+docker_image_id = image.get("id")
 if descriptor.get("mediaType") in (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -46,15 +46,29 @@ if descriptor.get("mediaType") in (
     manifests = [item for item in image.get("manifests", []) if item.get("platform") == platform]
     if len(manifests) != 1:
         raise SystemExit("pre-test Docker index does not identify exactly one requested platform manifest")
-    allowed.append(manifests[0].get("digest"))
-if image.get("descriptor") is not None and image["descriptor"].get("digest") != descriptor_digest:
-    raise SystemExit("pre-test Docker descriptor differs from the Buildx output descriptor")
-if image.get("id") not in (config_digest, descriptor_digest):
-    raise SystemExit(f"pre-test Docker ID {image.get('id')!r} has no typed relationship to Buildx config/descriptor")
-if image_id not in allowed:
-    raise SystemExit(f"runtime container image ID {image_id!r} has no typed relationship to the qualified image")
+inspected_descriptor = image.get("descriptor")
+if inspected_descriptor is not None:
+    if (
+        inspected_descriptor.get("digest") != descriptor_digest
+        or inspected_descriptor.get("media_type") != descriptor.get("mediaType")
+        or inspected_descriptor.get("size") != descriptor.get("size")
+    ):
+        raise SystemExit("pre-test Docker descriptor differs from the Buildx output descriptor")
+    if config_digest is not None and docker_image_id not in (config_digest, descriptor_digest):
+        raise SystemExit("pre-test Docker image ID is unrelated to the Buildx config or output descriptor")
+elif config_digest is not None and docker_image_id != config_digest:
+    raise SystemExit(f"pre-test Docker ID {docker_image_id!r} has no typed relationship to the Buildx config digest")
+elif config_digest is None:
+    raise SystemExit("Buildx config digest is absent and Docker inspection exposes no output descriptor relationship")
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", docker_image_id or ""):
+    raise SystemExit("pre-test Docker image ID is malformed")
 if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
     raise SystemExit("runtime container image ID is malformed")
+# The Buildx config digest can be absent on a containerd-backed Docker image
+# store. In that case, the exact config digest is only independently known
+# after the saved archive has been parsed. Record the runtime ID here and let
+# container_image_identity.py verify it against the verified config,
+# descriptor, and archive relationships before qualification can pass.
 path = evidence_path
 items = json.load(open(path, encoding="utf-8"))
 items.append({"case": label, "exit_code": int(status), "container_image_id": image_id})

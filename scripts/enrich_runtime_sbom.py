@@ -211,7 +211,8 @@ def verify_container_image_package(
         raise ValueError("scanner container package digest is missing or malformed")
     scanner_digest = scanner_checksums[0]
     scanner_image_digest = f"sha256:{scanner_digest}"
-    expected_purl = f"pkg:oci/cloudattack@sha256%3A{scanner_digest}?arch={architecture}&tag=qualification"
+    expected_tag = image_reference.rsplit(":", 1)[1]
+    expected_purl = f"pkg:oci/cloudattack@sha256%3A{scanner_digest}?arch={architecture}&tag={expected_tag}"
     if not isinstance(refs, list) or not any(
         item.get("referenceType") == "purl"
         and item.get("referenceCategory") == "PACKAGE-MANAGER"
@@ -219,8 +220,8 @@ def verify_container_image_package(
         for item in refs if isinstance(item, dict)
     ):
         raise ValueError("scanner container package PURL does not match its digest, architecture, and qualification tag")
-    if container.get("primaryPackagePurpose") != "CONTAINER" or container.get("versionInfo") != "qualification":
-        raise ValueError("scanner CloudAttack package is not the expected qualification image")
+    if container.get("primaryPackagePurpose") != "CONTAINER" or container.get("versionInfo") != expected_tag:
+        raise ValueError("scanner CloudAttack package does not identify the exact qualified image tag")
     # Syft's SPDX root checksum is a scanner-specific identity. It is not
     # necessarily an OCI index, manifest, or config digest; keep it distinct
     # and require its PURL/tag/platform to match the exact verified image

@@ -243,7 +243,7 @@ jobs:
             --raw "$raw_sbom" --output "$sbom_file" --license LICENSE \
             --archive "$image_archive" --version "${RELEASE_TAG#v}" \
             --revision "$RELEASE_REVISION" --go-version "$go_version" \
-            --image-config-digest "$config_digest" --image-reference "$image_ref" \
+            --image-digest "$config_digest" --image-reference "$image_ref" \
             --image-architecture "$TARGET_ARCH" \
             --executable "container/cloudattack-$TARGET_ARCH" --image-identity "$identity"
           cat > "container-image-$TARGET_ARCH.json" <<EOF

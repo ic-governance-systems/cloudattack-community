@@ -134,6 +134,10 @@ class ContainerImageIdentityTests(unittest.TestCase):
         self.assertEqual(result["docker_image_id_kind"], "config")
         self.assertEqual(result["config_digest"], self.config_digest)
 
+    def test_derives_config_digest_from_verified_docker_archive_when_buildx_omits_it(self) -> None:
+        archive = inspect_docker_archive(self.archive, self.image_ref, None, VERSION, REVISION, ARCH)
+        self.assertEqual(archive["config_digest"], self.config_digest)
+
     def test_accepts_containerd_manifest_id_without_equating_it_to_config(self) -> None:
         result = validate_image_identity(
             self.metadata, self.snapshot_descriptor.copy(), self.snapshot_descriptor.copy(), self.archive_identity,
@@ -142,6 +146,31 @@ class ContainerImageIdentityTests(unittest.TestCase):
         self.assertEqual(result["docker_image_id_kind"], "manifest")
         self.assertNotEqual(result["docker_image_id"], result["config_digest"])
         self.assertFalse(result["legacy_config_id_comparison"]["equal"])
+
+    def test_accepts_missing_buildx_config_digest_only_with_docker_descriptor_evidence(self) -> None:
+        metadata = json.loads(json.dumps(self.metadata))
+        metadata["containerimage.config.digest"] = None
+        result = validate_image_identity(
+            metadata, self.snapshot_descriptor.copy(), self.snapshot_descriptor.copy(), self.archive_identity,
+            image_reference=self.image_ref, architecture=ARCH,
+        )
+        self.assertEqual(result["config_digest"], self.config_digest)
+        self.assertEqual(result["docker_image_id_kind"], "manifest")
+
+        config_id_with_descriptor = json.loads(json.dumps(self.snapshot_config))
+        config_id_with_descriptor["descriptor"] = self.snapshot_descriptor["descriptor"]
+        result = validate_image_identity(
+            metadata, config_id_with_descriptor, json.loads(json.dumps(config_id_with_descriptor)), self.archive_identity,
+            image_reference=self.image_ref, architecture=ARCH,
+        )
+        self.assertEqual(result["config_digest"], self.config_digest)
+        self.assertEqual(result["docker_image_id_kind"], "config")
+
+        with self.assertRaisesRegex(ValueError, "no output descriptor relationship"):
+            validate_image_identity(
+                metadata, self.snapshot_config.copy(), self.snapshot_config.copy(), self.archive_identity,
+                image_reference=self.image_ref, architecture=ARCH,
+            )
 
     def test_accepts_index_id_only_with_the_requested_platform_manifest_relation(self) -> None:
         index_digest = "sha256:" + "b" * 64
@@ -187,6 +216,16 @@ class ContainerImageIdentityTests(unittest.TestCase):
         self.assertEqual(set(safe), {"containerimage.config.digest", "containerimage.digest", "containerimage.descriptor"})
         self.assertEqual(safe["containerimage.descriptor"]["annotations"], {"config.digest": self.config_digest})
         self.assertNotIn("secret-looking-context", output.read_text(encoding="utf-8"))
+
+    def test_sanitizes_missing_config_digest_without_inventing_a_value(self) -> None:
+        raw = dict(self.metadata)
+        raw.pop("containerimage.config.digest")
+        source = self.directory / "buildx-config-absent.json"
+        output = self.directory / "buildx-config-absent-safe.json"
+        source.write_text(json.dumps(raw), encoding="utf-8")
+        safe = sanitize_build_metadata(source, output)
+        self.assertIsNone(safe["containerimage.config.digest"])
+        self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["containerimage.config.digest"])
 
     def test_build_metadata_failure_diagnostic_is_allowlisted(self) -> None:
         source = self.directory / "buildx-malformed.json"
@@ -307,6 +346,21 @@ class ContainerImageIdentityTests(unittest.TestCase):
         compatible = inspect_oci_archive(compatible_oci, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
         self.assertEqual(compatible["platform_manifest_digest"], manifest_digest)
         self.assertTrue(compatible["docker_compat_manifest_sha256"])
+        self.assertEqual(
+            inspect_oci_archive(compatible_oci, None, VERSION, REVISION, ARCH, IMAGE_REF)["config_digest"],
+            config_digest,
+        )
+        missing_buildx_config = json.loads(json.dumps(self.metadata))
+        missing_buildx_config["containerimage.config.digest"] = None
+        reserialized = validate_image_identity(
+            missing_buildx_config,
+            json.loads(json.dumps(self.snapshot_descriptor)),
+            json.loads(json.dumps(self.snapshot_descriptor)),
+            compatible,
+            image_reference=IMAGE_REF,
+            architecture=ARCH,
+        )
+        self.assertEqual(reserialized["config_digest"], config_digest)
         ambiguous_index = {
             "schemaVersion": 2,
             "manifests": [

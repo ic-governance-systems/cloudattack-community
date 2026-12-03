@@ -152,7 +152,7 @@ def validate_config(config_bytes: bytes, expected_config_digest: str, version: s
     return config, diff_ids
 
 
-def inspect_docker_archive(archive_path: Path, expected_reference: str, expected_config_digest: str, version: str, revision: str, architecture: str) -> dict:
+def inspect_docker_archive(archive_path: Path, expected_reference: str, expected_config_digest: str | None, version: str, revision: str, architecture: str) -> dict:
     """Validate a `docker save` archive; its Config field identifies config bytes."""
     try:
         if archive_path.stat().st_size > MAX_ARCHIVE:
@@ -172,11 +172,18 @@ def inspect_docker_archive(archive_path: Path, expected_reference: str, expected
                 raise ValueError("Docker archive configuration path is invalid")
             if not isinstance(layers, list) or not layers or len(layers) > 32 or any(not isinstance(item, str) for item in layers) or len(set(layers)) != len(layers):
                 raise ValueError("Docker archive layer inventory is invalid or ambiguous")
+            config_component = config_path.removeprefix("blobs/sha256/")
+            config_hex = config_component.removesuffix(".json")
+            if not re.fullmatch(r"[0-9a-f]{64}", config_hex):
+                raise ValueError("Docker archive configuration path does not contain a SHA-256 digest")
+            config_digest = f"sha256:{config_hex}"
+            if expected_config_digest is not None and config_digest != expected_config_digest:
+                raise ValueError("Docker archive configuration path does not match the expected config digest")
             config_bytes = read_tar_file(image, members, config_path, MAX_CONFIG)
-            config, expected_diff_ids = validate_config(config_bytes, expected_config_digest, version, revision, architecture)
+            config, expected_diff_ids = validate_config(config_bytes, config_digest, version, revision, architecture)
             allowed_config_paths = {
-                f"blobs/sha256/{expected_config_digest.removeprefix('sha256:')}",
-                f"blobs/sha256/{expected_config_digest.removeprefix('sha256:')}.json",
+                f"blobs/sha256/{config_digest.removeprefix('sha256:')}",
+                f"blobs/sha256/{config_digest.removeprefix('sha256:')}.json",
             }
             if config_path not in allowed_config_paths:
                 raise ValueError("Docker archive configuration path does not identify its config digest")
@@ -205,7 +212,7 @@ def inspect_docker_archive(archive_path: Path, expected_reference: str, expected
                 "archive_sha256": sha256_file(archive_path),
                 "archive_manifest_sha256": digest(manifest_bytes),
                 "config_path": config_path,
-                "config_digest": expected_config_digest,
+                "config_digest": config_digest,
                 "layer_diff_ids": observed_diff_ids,
                 "executable_sha256": hashlib.sha256(executables[0]).hexdigest(),
                 "os": config["os"],
@@ -228,7 +235,7 @@ def _oci_blob(tar: tarfile.TarFile, members: dict[str, list[tarfile.TarInfo]], d
     return blob_digest, data
 
 
-def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version: str, revision: str, architecture: str, expected_reference: str) -> dict:
+def inspect_oci_archive(archive_path: Path, expected_config_digest: str | None, version: str, revision: str, architecture: str, expected_reference: str) -> dict:
     """Validate an OCI image-layout archive and all descriptor relationships."""
     try:
         if archive_path.stat().st_size > MAX_ARCHIVE:
@@ -283,9 +290,9 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version
             if not isinstance(config_descriptor, dict) or config_descriptor.get("mediaType") not in ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"):
                 raise ValueError("OCI image manifest configuration media type is unsupported")
             config_digest, config_bytes = _oci_blob(image, members, config_descriptor, MAX_CONFIG)
-            if config_digest != expected_config_digest:
+            if expected_config_digest is not None and config_digest != expected_config_digest:
                 raise ValueError("OCI image manifest config descriptor does not match the expected configuration digest")
-            config, expected_diff_ids = validate_config(config_bytes, expected_config_digest, version, revision, architecture)
+            config, expected_diff_ids = validate_config(config_bytes, config_digest, version, revision, architecture)
             layers = manifest.get("layers")
             if not isinstance(layers, list) or not layers or len(layers) > 32 or len(layers) != len(expected_diff_ids):
                 raise ValueError("OCI image manifest layer inventory does not match its configuration")
@@ -372,7 +379,21 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
         raise ValueError("expected image reference does not match the target platform")
     if not all(isinstance(obj, dict) for obj in (build_metadata, before, after, archive)):
         raise ValueError("image identity evidence is missing or malformed")
-    config_digest = _digest(build_metadata.get("containerimage.config.digest"), "Buildx config digest")
+    reported_config_digest = build_metadata.get("containerimage.config.digest")
+    if reported_config_digest is None:
+        config_digest = _digest(archive.get("config_digest"), "saved archive config digest")
+        for label, snapshot in (("before", before), ("after", after)):
+            inspected_descriptor = snapshot.get("descriptor")
+            if not isinstance(inspected_descriptor, dict):
+                raise ValueError(f"Buildx config digest is absent and Docker inspect {label} has no output descriptor relationship")
+            if (
+                inspected_descriptor.get("digest") != build_metadata.get("containerimage.digest")
+                or inspected_descriptor.get("media_type") != (build_metadata.get("containerimage.descriptor") or {}).get("mediaType")
+                or inspected_descriptor.get("size") != (build_metadata.get("containerimage.descriptor") or {}).get("size")
+            ):
+                raise ValueError(f"Buildx config digest is absent and Docker inspect {label} does not identify the exact output descriptor")
+    else:
+        config_digest = _digest(reported_config_digest, "Buildx config digest")
     build_digest = _digest(build_metadata.get("containerimage.digest"), "Buildx output digest")
     descriptor = build_metadata.get("containerimage.descriptor")
     if not isinstance(descriptor, dict):
@@ -391,7 +412,7 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
     if not isinstance(descriptor.get("size"), int) or descriptor["size"] <= 0:
         raise ValueError("Buildx output descriptor size is invalid")
     if archive.get("config_digest") != config_digest:
-        raise ValueError("saved archive configuration does not match the exact Buildx config digest")
+        raise ValueError("saved archive configuration does not match the verified config digest")
     if archive.get("os") != "linux" or archive.get("architecture") != architecture:
         raise ValueError("saved archive platform does not match the requested target")
     if archive.get("archive_format") == "oci-layout":
@@ -432,11 +453,10 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
                 raise ValueError(f"Docker inspect {label} descriptor does not match the Buildx output descriptor")
             if inspect_descriptor.get("size") != descriptor.get("size"):
                 raise ValueError(f"Docker inspect {label} descriptor size does not match the Buildx output descriptor")
-            identity_kind = "manifest" if descriptor_type in MANIFEST_TYPES else "index"
-            if inspect_id != inspect_descriptor_digest:
-                raise ValueError(f"Docker inspect {label} ID does not match its reported descriptor digest")
-        elif inspect_id == config_digest:
+        if inspect_id == config_digest:
             identity_kind = "config"
+        elif inspect_id == descriptor_digest and inspect_descriptor is not None:
+            identity_kind = "manifest" if descriptor_type in MANIFEST_TYPES else "index"
         else:
             raise ValueError(
                 f"Docker inspect {label} ID {inspect_id} has no typed relationship to config {config_digest} or descriptor {descriptor_digest}"
@@ -601,7 +621,8 @@ def sanitize_build_metadata(source: Path, destination: Path) -> dict:
     raw = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Buildx metadata root must be an object")
-    config_digest = _digest(raw.get("containerimage.config.digest"), "Buildx config digest")
+    raw_config_digest = raw.get("containerimage.config.digest")
+    config_digest = _digest(raw_config_digest, "Buildx config digest") if raw_config_digest is not None else None
     image_digest = _digest(raw.get("containerimage.digest"), "Buildx output digest")
     descriptor = raw.get("containerimage.descriptor")
     if not isinstance(descriptor, dict):
@@ -615,10 +636,13 @@ def sanitize_build_metadata(source: Path, destination: Path) -> dict:
     if annotations:
         if not isinstance(annotations, dict):
             raise ValueError("Buildx output descriptor annotations are malformed")
-        if annotations.get("config.digest") not in (None, config_digest):
+        annotation_config_digest = annotations.get("config.digest")
+        if annotation_config_digest is not None:
+            annotation_config_digest = _digest(annotation_config_digest, "Buildx descriptor config annotation")
+        if config_digest is not None and annotation_config_digest not in (None, config_digest):
             raise ValueError("Buildx descriptor config annotation disagrees with its config digest")
-        if annotations.get("config.digest"):
-            safe_descriptor["annotations"] = {"config.digest": config_digest}
+        if annotation_config_digest:
+            safe_descriptor["annotations"] = {"config.digest": annotation_config_digest}
     result = {
         "containerimage.config.digest": config_digest,
         "containerimage.digest": image_digest,
@@ -776,7 +800,9 @@ def main() -> None:
         }
         if any(environment != before_env for _, _, environment in captures):
             raise ValueError("runner or Docker/Buildx environment changed during qualification")
-        config_digest = _digest(metadata.get("containerimage.config.digest"), "Buildx config digest")
+        config_digest = metadata.get("containerimage.config.digest")
+        if config_digest is not None:
+            config_digest = _digest(config_digest, "Buildx config digest")
         archive_path = args.archive
         if archive_path.stat().st_size > MAX_ARCHIVE:
             raise ValueError("saved container image exceeds the 512 MiB verification limit")

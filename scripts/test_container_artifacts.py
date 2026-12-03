@@ -76,7 +76,7 @@ class ContainerArtifactVerificationTests(unittest.TestCase):
                 {"name": "cloudattack-community", "SPDXID": app_id, "versionInfo": "v1.1.0-rc.1", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION", "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceLocator": "pkg:golang/cloudattack-community@v1.1.0-rc.1", "referenceType": "purl"}]},
                 {"name": "gopkg.in/yaml.v3", "SPDXID": yaml_id, "versionInfo": "v3.0.1", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION"},
                 {"name": "stdlib", "SPDXID": stdlib_id, "versionInfo": "go1.26.11", "licenseDeclared": "BSD-3-Clause", "licenseConcluded": "NOASSERTION"},
-                {"name": "cloudattack", "SPDXID": container_id, "versionInfo": "qualification", "primaryPackagePurpose": "CONTAINER", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION", "checksums": [{"algorithm": "SHA256", "checksumValue": image_id.removeprefix("sha256:")}], "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceLocator": f"pkg:oci/cloudattack@sha256%3A{image_id.removeprefix('sha256:')}?arch={architecture}&tag=qualification", "referenceType": "purl"}]},
+                {"name": "cloudattack", "SPDXID": container_id, "versionInfo": f"qualified-{architecture}", "primaryPackagePurpose": "CONTAINER", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION", "checksums": [{"algorithm": "SHA256", "checksumValue": image_id.removeprefix("sha256:")}], "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceLocator": f"pkg:oci/cloudattack@sha256%3A{image_id.removeprefix('sha256:')}?arch={architecture}&tag=qualified-{architecture}", "referenceType": "purl"}]},
             ]
             relationships = [
                 {"spdxElementId": "SPDXRef-DOCUMENT", "relatedSpdxElement": container_id, "relationshipType": "DESCRIBES"},
@@ -203,13 +203,35 @@ class ContainerArtifactVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity is inconsistent"):
             MODULE.verify(self.directory, TAG, "d" * 40)
 
+    def test_rejects_runtime_image_id_not_linked_to_verified_image(self) -> None:
+        runtime_path = self.directory / "container-runtime-identities-amd64.json"
+        runtime_ids = json.loads(runtime_path.read_text(encoding="utf-8"))
+        runtime_ids[0]["container_image_id"] = "sha256:" + "f" * 64
+        runtime_path.write_text(json.dumps(runtime_ids), encoding="utf-8")
+        runtime_digest = hashlib.sha256(runtime_path.read_bytes()).hexdigest()
+
+        identity_path = self.directory / "container-identity-amd64.json"
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+        identity["runtime_container_identities"] = runtime_ids
+        identity["runtime_identities_sha256"] = runtime_digest
+        identity_path.write_text(json.dumps(identity), encoding="utf-8")
+        identity_digest = hashlib.sha256(identity_path.read_bytes()).hexdigest()
+
+        record_path = self.directory / "container-image-amd64.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["runtime_identities_sha256"] = runtime_digest
+        record["image_identity_sha256"] = identity_digest
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "runtime version image ID or exit status"):
+            MODULE.verify(self.directory, TAG, REVISION)
+
     def test_rejects_enriched_sbom_that_rewrites_scanner_container_identity(self) -> None:
         sbom_path = self.directory / "image-sbom-amd64.spdx.json"
         document = json.loads(sbom_path.read_text(encoding="utf-8"))
         package = next(item for item in document["packages"] if item["name"] == "cloudattack")
         altered = "d" * 64
         package["checksums"][0]["checksumValue"] = altered
-        package["externalRefs"][0]["referenceLocator"] = f"pkg:oci/cloudattack@sha256%3A{altered}?arch=amd64&tag=qualification"
+        package["externalRefs"][0]["referenceLocator"] = f"pkg:oci/cloudattack@sha256%3A{altered}?arch=amd64&tag=qualified-amd64"
         sbom_path.write_text(json.dumps(document), encoding="utf-8")
         record_path = self.directory / "container-image-amd64.json"
         record = json.loads(record_path.read_text(encoding="utf-8"))
