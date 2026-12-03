@@ -36,7 +36,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          unformatted="$(gofmt -l $(find . -name '*.go' -not -path './.git/*'))"
+          mapfile -d '' go_files < <(find . -type f -name '*.go' -not -path './.git/*' -print0)
+          unformatted=""
+          if ((${#go_files[@]})); then
+            unformatted="$(gofmt -l "${go_files[@]}")"
+          fi
           test -z "$unformatted" || { printf 'Unformatted Go files:\n%s\n' "$unformatted"; exit 1; }
           git diff --check
 
