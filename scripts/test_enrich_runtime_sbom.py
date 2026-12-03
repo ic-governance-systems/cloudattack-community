@@ -26,6 +26,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.license = self.directory / "LICENSE"
         self.archive = self.directory / "archive.tar.gz"
         self.binary = self.directory / "cloudattack"
+        self.image_identity = self.directory / "container-identity.json"
         self.license.write_text("custom community terms\n", encoding="utf-8")
         self.archive.write_bytes(b"qualified archive")
         self.binary.write_bytes(b"exact qualified cloudattack executable")
@@ -79,6 +80,19 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
                 info.size = len(content)
                 image.addfile(info, io.BytesIO(content))
         self.image_digest = f"sha256:{config_hex}"
+        descriptor_digest = "sha256:" + "b" * 64
+        executable_digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.image_identity.write_text(json.dumps({
+            "schema_version": 1,
+            "image_reference": self.image_reference,
+            "platform": f"linux/{self.architecture}",
+            "config_digest": self.image_digest,
+            "output_descriptor": {"digest": descriptor_digest, "media_type": "application/vnd.oci.image.manifest.v1+json"},
+            "docker_image_id_kind": "config",
+            "docker_image_id": self.image_digest,
+            "runtime_image_digests": [self.image_digest, descriptor_digest],
+            "archive": {"config_digest": self.image_digest, "os": "linux", "architecture": self.architecture, "executable_sha256": executable_digest},
+        }), encoding="utf-8")
         self.document["packages"][0]["versionInfo"] = app_version
         self.document["packages"][0]["externalRefs"] = [{
             "referenceCategory": "PACKAGE-MANAGER",
@@ -88,14 +102,14 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.document["packages"].append({
             "name": "cloudattack",
             "SPDXID": "SPDXRef-DocumentRoot-Image-cloudattack",
-            "versionInfo": "qualification",
+            "versionInfo": "qualified-amd64",
             "primaryPackagePurpose": "CONTAINER",
             "licenseDeclared": "NOASSERTION",
             "licenseConcluded": "NOASSERTION",
             "checksums": [{"algorithm": "SHA256", "checksumValue": RC4_SYFT_CONTAINER_DIGEST}],
             "externalRefs": [{
                 "referenceCategory": "PACKAGE-MANAGER",
-                "referenceLocator": f"pkg:oci/cloudattack@sha256%3A{RC4_SYFT_CONTAINER_DIGEST}?arch=amd64&tag=qualification",
+                "referenceLocator": f"pkg:oci/cloudattack@sha256%3A{RC4_SYFT_CONTAINER_DIGEST}?arch=amd64&tag=qualified-amd64",
                 "referenceType": "purl",
             }],
         })
@@ -126,6 +140,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
             self.image_reference,
             self.architecture,
             self.binary,
+            self.image_identity,
         )
 
     def tearDown(self) -> None:
@@ -192,12 +207,23 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         container = next(item for item in reviewed["packages"] if item["name"] == "cloudattack")
         app = next(item for item in reviewed["packages"] if item["name"] == "cloudattack-community")
         self.assertEqual(self.raw.read_bytes(), original)
-        self.assertEqual(container["versionInfo"], "qualification")
+        self.assertEqual(container["versionInfo"], "qualified-amd64")
         self.assertEqual(container["primaryPackagePurpose"], "CONTAINER")
         self.assertEqual(container["licenseDeclared"], "NOASSERTION")
         self.assertEqual(app["versionInfo"], "v1.1.0-rc.4")
-        self.assertEqual(evidence["container_identity"]["scanner_image_digest"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
-        self.assertIn("scanner's OCI container root package was validated", reviewed["annotations"][0]["comment"])
+        self.assertEqual(evidence["container_identity"]["syft_root_package_checksum"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
+        comment = reviewed["annotations"][0]["comment"]
+        self.assertIn(f"Docker image ID: {self.image_digest} (type config)", comment)
+        self.assertIn(evidence["container_identity"]["output_descriptor_digest"], comment)
+        self.assertIn("scanner's OCI container root package identity was retained as a Syft-specific checksum", reviewed["annotations"][0]["comment"])
+
+    def test_rejects_mismatched_typed_docker_image_id(self) -> None:
+        self.prepare_container_sbom()
+        identity = json.loads(self.image_identity.read_text(encoding="utf-8"))
+        identity["docker_image_id"] = "sha256:" + "f" * 64
+        self.image_identity.write_text(json.dumps(identity), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "image identity does not match"):
+            self.enrich_container()
 
     def test_rejects_wrong_application_version_in_container_sbom(self) -> None:
         self.prepare_container_sbom(app_version="v9.9.9")
@@ -206,9 +232,25 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
 
     def test_rejects_wrong_image_identity(self) -> None:
         self.prepare_container_sbom()
-        self.document["packages"][-1]["externalRefs"][0]["referenceLocator"] = "pkg:oci/cloudattack@sha256%3A" + "0" * 64 + "?arch=amd64&tag=qualification"
+        self.document["packages"][-1]["externalRefs"][0]["referenceLocator"] = "pkg:oci/cloudattack@sha256%3A" + "0" * 64 + "?arch=amd64&tag=qualified-amd64"
         self.write_raw()
         with self.assertRaisesRegex(ValueError, "PURL does not match"):
+            self.enrich_container()
+
+    def test_accepts_syft_root_checksum_as_distinct_from_oci_image_digests(self) -> None:
+        self.prepare_container_sbom()
+        evidence = self.enrich_container()
+        identity = evidence["container_identity"]
+        self.assertNotIn(identity["syft_root_package_checksum"], json.loads(self.image_identity.read_text())[
+            "runtime_image_digests"
+        ])
+
+    def test_rejects_sbom_bound_to_a_different_image_reference(self) -> None:
+        self.prepare_container_sbom()
+        identity = json.loads(self.image_identity.read_text())
+        identity["image_reference"] = "cloudattack:qualified-arm64"
+        self.image_identity.write_text(json.dumps(identity), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not match the SBOM image reference and architecture"):
             self.enrich_container()
 
     def test_rejects_missing_container_identity_relationship(self) -> None:
@@ -229,7 +271,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.prepare_container_sbom()
         self.document["packages"][-1]["versionInfo"] = "UNKNOWN"
         self.write_raw()
-        with self.assertRaisesRegex(ValueError, "expected qualification image"):
+        with self.assertRaisesRegex(ValueError, "exact qualified image tag"):
             self.enrich_container()
 
     def test_rejects_tampered_source_revision_label(self) -> None:
@@ -257,8 +299,16 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.assertIn("if: ${{ failure() }}", diagnostic_step)
         self.assertIn("image-sbom-${{ matrix.arch }}.raw.spdx.json", diagnostic_step)
         self.assertIn("cloudattack-image-${{ matrix.arch }}.tar", diagnostic_step)
+        self.assertIn("container-image-before-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-image-after-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-runtime-identities-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-build-identity.json", diagnostic_step)
         self.assertIn("container-diagnostic-${{ matrix.arch }}.txt", diagnostic_step)
         self.assertIn("retention-days: 7", diagnostic_step)
+        self.assertIn("Upload diagnostic preflight evidence", workflow)
+        self.assertIn("diagnostic-container-${{ matrix.arch }}", workflow)
+        self.assertIn("--image-digest \"$config_digest\"", workflow)
+        self.assertNotIn("--image-config-digest", workflow)
 
 
 if __name__ == "__main__":
