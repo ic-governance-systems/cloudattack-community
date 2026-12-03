@@ -163,7 +163,7 @@ class ContainerArtifactVerificationTests(unittest.TestCase):
             reviewed_packages[1]["licenseDeclared"] = YAML_LICENSE
             reviewed_packages[1]["licenseConcluded"] = YAML_LICENSE
             reviewed_packages[2]["licenseConcluded"] = GO_LICENSE
-            sbom_doc = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": "cloudattack", "creationInfo": {"creators": ["Organization: Anchore, Inc", "Tool: syft-1.57.2"]}, "packages": reviewed_packages, "relationships": relationships, "files": raw_doc["files"], "hasExtractedLicensingInfos": [{"licenseId": CLOUDATTACK_LICENSE, "extractedText": Path("LICENSE").read_text(encoding="utf-8")}], "annotations": [{"comment": f"{REVISION} {image_id} {archive_digest} {raw_digest}"}]}
+            sbom_doc = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": "cloudattack", "creationInfo": {"creators": ["Organization: Anchore, Inc", "Tool: syft-1.57.2"]}, "packages": reviewed_packages, "relationships": relationships, "files": raw_doc["files"], "hasExtractedLicensingInfos": [{"licenseId": CLOUDATTACK_LICENSE, "extractedText": Path("LICENSE").read_text(encoding="utf-8")}], "annotations": [{"comment": f"{REVISION} {image_id} (type config) {descriptor_digest} {archive_digest} {raw_digest}"}]}
             sbom.write_text(json.dumps(sbom_doc), encoding="utf-8")
             record = {
                 "schema_version": 1,
@@ -238,6 +238,18 @@ class ContainerArtifactVerificationTests(unittest.TestCase):
         record["sbom_sha256"] = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
         record_path.write_text(json.dumps(record), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "changed scanner container identity"):
+            MODULE.verify(self.directory, TAG, REVISION)
+
+    def test_rejects_enriched_sbom_missing_typed_descriptor_correlation(self) -> None:
+        sbom_path = self.directory / "image-sbom-amd64.spdx.json"
+        document = json.loads(sbom_path.read_text(encoding="utf-8"))
+        document["annotations"][0]["comment"] = f"{REVISION} sha256:{'a' * 64} (type config) image archive raw SBOM"
+        sbom_path.write_text(json.dumps(document), encoding="utf-8")
+        record_path = self.directory / "container-image-amd64.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["sbom_sha256"] = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not correlated to source, image, image archive, and raw SBOM"):
             MODULE.verify(self.directory, TAG, REVISION)
 
 

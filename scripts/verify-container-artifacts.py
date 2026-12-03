@@ -247,11 +247,17 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
         if len(licensing_info) != 1 or licensing_info[0].get("extractedText") != Path("LICENSE").read_text(encoding="utf-8"):
             raise ValueError(f"{architecture} custom Community licence text is missing from the SBOM")
         annotations = sbom_document.get("annotations", [])
+        identity_tokens = (
+            record["source_revision"],
+            identity["config_digest"],
+            descriptor["digest"],
+            record["docker_image_id"],
+            f"(type {image_id_kind})",
+            record["image_archive_sha256"],
+            record["raw_sbom_sha256"],
+        )
         if not any(
-            record["source_revision"] in item.get("comment", "")
-            and record["docker_image_id"] in item.get("comment", "")
-            and record["image_archive_sha256"] in item.get("comment", "")
-            and record["raw_sbom_sha256"] in item.get("comment", "")
+            all(token in item.get("comment", "") for token in identity_tokens)
             for item in annotations
         ):
             raise ValueError(f"{architecture} container SBOM is not correlated to source, image, image archive, and raw SBOM")

@@ -350,17 +350,45 @@ class ContainerImageIdentityTests(unittest.TestCase):
             inspect_oci_archive(compatible_oci, None, VERSION, REVISION, ARCH, IMAGE_REF)["config_digest"],
             config_digest,
         )
-        missing_buildx_config = json.loads(json.dumps(self.metadata))
-        missing_buildx_config["containerimage.config.digest"] = None
+        missing_buildx_config = {
+            "containerimage.config.digest": None,
+            "containerimage.digest": manifest_digest,
+            "containerimage.descriptor": {
+                "digest": manifest_digest,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "size": len(manifest_bytes),
+            },
+        }
+        manifest_snapshot = json.loads(json.dumps(self.snapshot_descriptor))
+        manifest_snapshot.update({
+            "id": manifest_digest,
+            "descriptor": {"digest": manifest_digest, "media_type": "application/vnd.oci.image.manifest.v1+json", "size": len(manifest_bytes)},
+        })
         reserialized = validate_image_identity(
             missing_buildx_config,
-            json.loads(json.dumps(self.snapshot_descriptor)),
-            json.loads(json.dumps(self.snapshot_descriptor)),
+            json.loads(json.dumps(manifest_snapshot)),
+            json.loads(json.dumps(manifest_snapshot)),
             compatible,
             image_reference=IMAGE_REF,
             architecture=ARCH,
         )
         self.assertEqual(reserialized["config_digest"], config_digest)
+        wrong_descriptor = json.loads(json.dumps(missing_buildx_config))
+        wrong_digest = "sha256:" + "d" * 64
+        wrong_descriptor["containerimage.digest"] = wrong_digest
+        wrong_descriptor["containerimage.descriptor"]["digest"] = wrong_digest
+        wrong_snapshot = json.loads(json.dumps(manifest_snapshot))
+        wrong_snapshot["id"] = wrong_digest
+        wrong_snapshot["descriptor"]["digest"] = wrong_digest
+        with self.assertRaisesRegex(ValueError, "OCI archive manifest does not match"):
+            validate_image_identity(
+                wrong_descriptor,
+                wrong_snapshot,
+                json.loads(json.dumps(wrong_snapshot)),
+                compatible,
+                image_reference=IMAGE_REF,
+                architecture=ARCH,
+            )
         ambiguous_index = {
             "schemaVersion": 2,
             "manifests": [

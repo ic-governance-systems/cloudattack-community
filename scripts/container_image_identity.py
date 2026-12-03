@@ -430,6 +430,8 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
                 raise ValueError("OCI archive index digest does not match the Buildx output index descriptor")
             if archive.get("index_size") != descriptor.get("size"):
                 raise ValueError("OCI archive index size does not match the Buildx output index descriptor")
+        elif reported_config_digest is None and archive_manifest != descriptor_digest:
+            raise ValueError("Buildx config digest is absent and OCI archive manifest does not match the output descriptor")
         if descriptor_type in INDEX_TYPES and archive_manifest == descriptor_digest:
             raise ValueError("OCI archive platform manifest digest is ambiguously reported as the Buildx index digest")
     elif archive.get("archive_format") != "docker-archive":

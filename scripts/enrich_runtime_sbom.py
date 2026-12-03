@@ -175,6 +175,7 @@ def verify_container_image_package(
     runtime_digests = verified_image_identity.get("runtime_image_digests")
     config_digest = verified_image_identity.get("config_digest")
     docker_image_id = verified_image_identity.get("docker_image_id")
+    docker_image_id_kind = verified_image_identity.get("docker_image_id_kind")
     expected_platform = f"linux/{architecture}"
     runtime_digest_values_valid = isinstance(runtime_digests, list) and all(
         isinstance(item, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", item)
@@ -188,6 +189,7 @@ def verify_container_image_package(
         or not isinstance(identity_descriptor, dict)
         or not isinstance(identity_descriptor.get("digest"), str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity_descriptor["digest"])
+        or docker_image_id_kind not in ("config", "manifest", "index")
         or not isinstance(identity_archive, dict)
         or identity_archive.get("config_digest") != config_digest
         or identity_archive.get("os") != "linux"
@@ -195,6 +197,8 @@ def verify_container_image_package(
         or identity_archive.get("executable_sha256") != executable_sha256
         or not isinstance(docker_image_id, str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", docker_image_id)
+        or (docker_image_id_kind == "config" and docker_image_id != config_digest)
+        or (docker_image_id_kind in ("manifest", "index") and docker_image_id != identity_descriptor["digest"])
         or not runtime_digest_values_valid
         or not {config_digest, identity_descriptor["digest"], docker_image_id}.issubset(set(runtime_digests))
     ):
@@ -293,7 +297,17 @@ def verify_container_image_package(
         raise ValueError("container SBOM scanner provenance is malformed")
     if "Tool: syft-1.57.2" not in creators:
         raise ValueError("container SBOM scanner identity is missing or unexpected")
-    return {"container_spdx_id": container_id, "application_spdx_id": app_id, "image_reference": image_reference, "syft_root_package_checksum": scanner_image_digest, "executable_sha256": executable_sha256}
+    return {
+        "container_spdx_id": container_id,
+        "application_spdx_id": app_id,
+        "image_reference": image_reference,
+        "config_digest": config_digest,
+        "output_descriptor_digest": identity_descriptor["digest"],
+        "docker_image_id": docker_image_id,
+        "docker_image_id_kind": docker_image_id_kind,
+        "syft_root_package_checksum": scanner_image_digest,
+        "executable_sha256": executable_sha256,
+    }
 
 
 def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: Path, version: str, revision: str, go_version: str, image_digest: str | None = None, image_reference: str | None = None, image_architecture: str | None = None, executable_path: Path | None = None, image_identity_path: Path | None = None) -> dict:
@@ -352,8 +366,8 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             verified_image_identity=image_identity,
         )
         # The package named "cloudattack" is Syft's OCI image root (purpose
-        # CONTAINER, version "qualification"), not an executable alias. Keep
-        # its scanner identity intact; the verified Go module is the app.
+        # CONTAINER), not an executable alias. Keep its scanner identity
+        # intact; the verified Go module is the app.
         app_aliases = []
     else:
         # For native executable SBOMs, retain the existing reviewed CPE-alias
@@ -382,6 +396,11 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
     artifact_digest = sha256(archive_path)
     document["name"] = f"CloudAttack {version} runtime licence evidence at {revision}"
     document["documentNamespace"] = f"{document['documentNamespace'].rstrip('/')}/licence-reviewed-{raw_digest}"
+    typed_image_evidence = (
+        f"Docker image ID: {container_evidence['docker_image_id']} (type {container_evidence['docker_image_id_kind']}); "
+        f"container output descriptor digest: {container_evidence['output_descriptor_digest']}; "
+        if container_evidence else "Docker image ID and output descriptor: not applicable; "
+    )
     document.setdefault("annotations", []).append({
         "annotationDate": document.get("creationInfo", {}).get("created"),
         "annotationType": "OTHER",
@@ -390,6 +409,7 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             f"Reviewed runtime licence conclusions. Source revision: {revision}; "
             f"release version: {version}; archive SHA-256: {artifact_digest}; "
             f"container image config digest: {image_digest or 'not applicable'}; "
+            f"{typed_image_evidence}"
             f"Syft root-package checksum: {container_evidence['syft_root_package_checksum'] if container_evidence else 'not applicable'}; "
             f"unaltered scanner SBOM SHA-256: {raw_digest}. "
             "yaml.v3 uses file-scoped MIT and Apache-2.0 terms as documented by upstream v3.0.1."

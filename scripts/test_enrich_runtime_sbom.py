@@ -88,6 +88,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
             "platform": f"linux/{self.architecture}",
             "config_digest": self.image_digest,
             "output_descriptor": {"digest": descriptor_digest, "media_type": "application/vnd.oci.image.manifest.v1+json"},
+            "docker_image_id_kind": "config",
             "docker_image_id": self.image_digest,
             "runtime_image_digests": [self.image_digest, descriptor_digest],
             "archive": {"config_digest": self.image_digest, "os": "linux", "architecture": self.architecture, "executable_sha256": executable_digest},
@@ -211,7 +212,18 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.assertEqual(container["licenseDeclared"], "NOASSERTION")
         self.assertEqual(app["versionInfo"], "v1.1.0-rc.4")
         self.assertEqual(evidence["container_identity"]["syft_root_package_checksum"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
+        comment = reviewed["annotations"][0]["comment"]
+        self.assertIn(f"Docker image ID: {self.image_digest} (type config)", comment)
+        self.assertIn(evidence["container_identity"]["output_descriptor_digest"], comment)
         self.assertIn("scanner's OCI container root package identity was retained as a Syft-specific checksum", reviewed["annotations"][0]["comment"])
+
+    def test_rejects_mismatched_typed_docker_image_id(self) -> None:
+        self.prepare_container_sbom()
+        identity = json.loads(self.image_identity.read_text(encoding="utf-8"))
+        identity["docker_image_id"] = "sha256:" + "f" * 64
+        self.image_identity.write_text(json.dumps(identity), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "image identity does not match"):
+            self.enrich_container()
 
     def test_rejects_wrong_application_version_in_container_sbom(self) -> None:
         self.prepare_container_sbom(app_version="v9.9.9")
