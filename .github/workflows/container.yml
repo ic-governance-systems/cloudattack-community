@@ -16,6 +16,11 @@ on:
         description: Successful Release qualification workflow run ID that contains the exact candidate artifacts
         required: true
         type: string
+      diagnostic-only:
+        description: Use branch verification code with an existing qualified release binary; outputs remain diagnostic and cannot publish
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -38,7 +43,7 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-tag }}
+          ref: ${{ inputs.diagnostic-only && github.ref || inputs.release-tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -57,6 +62,7 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           PUBLISH_REQUESTED: ${{ inputs.publish }}
           WORKFLOW_REF: ${{ github.ref }}
+          DIAGNOSTIC_ONLY: ${{ inputs.diagnostic-only }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$ ]]
@@ -65,10 +71,20 @@ jobs:
           mkdir -p dist container
           gh run view "$RELEASE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --json workflowName,headSha,event,status,conclusion,headBranch > release-run.json
-          revision="$(git rev-parse HEAD)"
-          [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
-          git fetch origin main --quiet
-          git merge-base --is-ancestor HEAD origin/main
+          if [[ "$DIAGNOSTIC_ONLY" == "true" ]]; then
+            [[ "$PUBLISH_REQUESTED" == "false" ]]
+            [[ "$WORKFLOW_REF" == refs/heads/fix/ca16-rq2-container-image-identity ]]
+            source_revision="$(git rev-parse HEAD)"
+            git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" --quiet
+            revision="$(git rev-list -n 1 "$RELEASE_TAG")"
+            echo "Diagnostic preflight only: workflow code $source_revision; release executable revision $revision"
+          else
+            revision="$(git rev-parse HEAD)"
+            [[ "$(git describe --tags --exact-match HEAD)" == "$RELEASE_TAG" ]]
+            git fetch origin main --quiet
+            git merge-base --is-ancestor HEAD origin/main
+            source_revision="$revision"
+          fi
           python scripts/verify-release-run.py --record release-run.json --tag "$RELEASE_TAG" --revision "$revision"
           if [[ "$PUBLISH_REQUESTED" == "true" && "$WORKFLOW_REF" != "refs/tags/$RELEASE_TAG" ]]; then
             echo "Container publication must be dispatched from the exact qualified release tag" >&2
@@ -76,6 +92,30 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "workflow-source-revision=$source_revision" >> "$GITHUB_OUTPUT"
+
+      - name: Record non-release diagnostic source context
+        if: ${{ inputs.diagnostic-only }}
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+          WORKFLOW_SOURCE_REVISION: ${{ steps.release.outputs.workflow-source-revision }}
+          RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+        run: |
+          set -euo pipefail
+          cat > "container-diagnostic-context-$TARGET_ARCH.json" <<EOF
+          {
+            "classification": "diagnostic-only-not-release-qualification",
+            "container_workflow_run_id": "$GITHUB_RUN_ID",
+            "release_tag": "$RELEASE_TAG",
+            "release_source_revision": "$RELEASE_REVISION",
+            "release_workflow_run_id": "$RELEASE_RUN_ID",
+            "workflow_source_revision": "$WORKFLOW_SOURCE_REVISION",
+            "platform": "linux/$TARGET_ARCH"
+          }
+          EOF
 
       - name: Download exact release artifacts from that workflow run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -110,18 +150,40 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
-        run: docker buildx build --platform "linux/${{ matrix.arch }}" --build-arg VERSION="$RELEASE_VERSION" --build-arg REVISION="$RELEASE_REVISION" --load --tag cloudattack:qualification .
+        run: docker buildx build --platform "linux/${{ matrix.arch }}" --build-arg VERSION="$RELEASE_VERSION" --build-arg REVISION="$RELEASE_REVISION" --metadata-file container-build-metadata.json --load --tag cloudattack:qualification .
+
+      - name: Retain only allowlisted Buildx identity metadata
+        run: |
+          python scripts/container_image_identity.py sanitize-build-metadata --input container-build-metadata.json --output container-build-identity.json
+          rm -f container-build-metadata.json
+
+      - name: Pin the tested image reference
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: docker tag cloudattack:qualification "cloudattack:qualified-$TARGET_ARCH"
+
+      - name: Capture allowlisted runner and image identity before testing
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: python scripts/container_image_identity.py capture --output "container-image-before-$TARGET_ARCH.json" --image-reference "cloudattack:qualified-$TARGET_ARCH" --phase before
 
       - name: Run container behavior and privacy qualification
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
-        run: bash scripts/qualify-container.sh cloudattack:qualification "$RELEASE_VERSION" "$RELEASE_REVISION"
+          RUNTIME_EVIDENCE: container-runtime-identities-${{ matrix.arch }}.json
+        run: bash scripts/qualify-container.sh "cloudattack:qualified-${{ matrix.arch }}" "$RELEASE_VERSION" "$RELEASE_REVISION" "container-image-before-${{ matrix.arch }}.json" container-build-identity.json
+
+      - name: Capture tested image identity before SBOM and vulnerability scans
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: python scripts/container_image_identity.py capture --output "container-image-pre-scan-$TARGET_ARCH.json" --image-reference "cloudattack:qualified-$TARGET_ARCH" --phase pre-scan
 
       - name: Generate platform-specific image SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: cloudattack:qualification
+          image: cloudattack:qualified-${{ matrix.arch }}
           format: spdx-json
           output-file: image-sbom-${{ matrix.arch }}.raw.spdx.json
           syft-version: v1.57.2
@@ -133,10 +195,15 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: cloudattack:qualification
+          image-ref: cloudattack:qualified-${{ matrix.arch }}
           severity: CRITICAL,HIGH
           exit-code: "1"
           ignore-unfixed: false
+
+      - name: Capture tested image identity after scans
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: python scripts/container_image_identity.py capture --output "container-image-post-scan-$TARGET_ARCH.json" --image-reference "cloudattack:qualified-$TARGET_ARCH" --phase post-scan
 
       - name: Save the tested image and bind it to its SBOM and source
         shell: bash
@@ -147,23 +214,36 @@ jobs:
         run: |
           set -euo pipefail
           expected_platform="linux/$TARGET_ARCH"
-          actual_platform="$(docker image inspect cloudattack:qualification --format '{{.Os}}/{{.Architecture}}')"
+          actual_platform="$(docker image inspect "cloudattack:qualified-$TARGET_ARCH" --format '{{.Os}}/{{.Architecture}}')"
           test "$actual_platform" = "$expected_platform"
           image_ref="cloudattack:qualified-$TARGET_ARCH"
-          docker tag cloudattack:qualification "$image_ref"
-          image_id="$(docker image inspect "$image_ref" --format '{{.Id}}')"
           image_archive="cloudattack-image-$TARGET_ARCH.tar"
           raw_sbom="image-sbom-$TARGET_ARCH.raw.spdx.json"
           sbom_file="image-sbom-$TARGET_ARCH.spdx.json"
-          docker save --output "$image_archive" "$image_ref"
+          before="container-image-before-$TARGET_ARCH.json"
+          after="container-image-after-$TARGET_ARCH.json"
+          identity="container-identity-$TARGET_ARCH.json"
+          docker save --platform "$expected_platform" --output "$image_archive" "$image_ref"
+          python scripts/container_image_identity.py capture --output "$after" --image-reference "$image_ref" --phase after
+          python scripts/container_image_identity.py verify \
+            --build-metadata container-build-identity.json --before "$before" --after "$after" \
+            --intermediate-snapshot "container-image-pre-scan-$TARGET_ARCH.json" \
+            --intermediate-snapshot "container-image-post-scan-$TARGET_ARCH.json" \
+            --runtime-identities "container-runtime-identities-$TARGET_ARCH.json" \
+            --archive "$image_archive" --image-reference "$image_ref" \
+            --version "${RELEASE_TAG#v}" --revision "$RELEASE_REVISION" \
+            --architecture "$TARGET_ARCH" --output "$identity"
+          config_digest="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["config_digest"])' "$identity")"
+          image_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["docker_image_id"])' "$identity")"
+          image_id_kind="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["docker_image_id_kind"])' "$identity")"
           go_version="$(python -c 'import json; d=json.load(open("dist/release-manifest.json", encoding="utf-8")); print(next(x["version"] for x in d["runtime_components"] if x["name"] == "Go standard library and runtime").removeprefix("go"))')"
           python scripts/enrich_runtime_sbom.py \
             --raw "$raw_sbom" --output "$sbom_file" --license LICENSE \
             --archive "$image_archive" --version "${RELEASE_TAG#v}" \
             --revision "$RELEASE_REVISION" --go-version "$go_version" \
-            --image-digest "$image_id" --image-reference "$image_ref" \
+            --image-config-digest "$config_digest" --image-reference "$image_ref" \
             --image-architecture "$TARGET_ARCH" \
-            --executable "container/cloudattack-$TARGET_ARCH"
+            --executable "container/cloudattack-$TARGET_ARCH" --image-identity "$identity"
           cat > "container-image-$TARGET_ARCH.json" <<EOF
           {
             "schema_version": 1,
@@ -171,9 +251,14 @@ jobs:
             "source_revision": "$RELEASE_REVISION",
             "platform": "$expected_platform",
             "image_reference": "$image_ref",
-            "image_id": "$image_id",
+            "docker_image_id": "$image_id",
+            "docker_image_id_kind": "$image_id_kind",
             "image_archive": "$image_archive",
             "image_archive_sha256": "$(sha256sum "$image_archive" | cut -d ' ' -f 1)",
+            "image_identity_file": "$identity",
+            "image_identity_sha256": "$(sha256sum "$identity" | cut -d ' ' -f 1)",
+            "runtime_identities_file": "container-runtime-identities-$TARGET_ARCH.json",
+            "runtime_identities_sha256": "$(sha256sum "container-runtime-identities-$TARGET_ARCH.json" | cut -d ' ' -f 1)",
             "sbom_file": "$sbom_file",
             "sbom_sha256": "$(sha256sum "$sbom_file" | cut -d ' ' -f 1)",
             "raw_sbom_file": "$raw_sbom",
@@ -181,18 +266,28 @@ jobs:
             "license_spdx_id": "LicenseRef-CloudAttack-Community-1.0"
           }
           EOF
+          python scripts/verify-container-artifacts.py \
+            --directory . --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" \
+            --architecture "$TARGET_ARCH"
 
       - name: Mark failure diagnostics as unqualified
         if: ${{ failure() }}
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+          DIAGNOSTIC_ONLY: ${{ inputs.diagnostic-only }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
+          if [[ "$DIAGNOSTIC_ONLY" == "true" ]]; then
+            classification="non-release-diagnostic"
+          else
+            classification="failed-container-qualification"
+          fi
           cat > "container-diagnostic-${TARGET_ARCH}.txt" <<EOF
-          Diagnostic only. This image did not pass container qualification and must not be distributed.
+          Classification: ${classification}. This image did not pass container qualification and must not be distributed.
+          workflow_source_revision=${GITHUB_SHA}
           release_tag=${RELEASE_TAG}
-          source_revision=${RELEASE_REVISION}
+          release_source_revision=${RELEASE_REVISION:-unavailable}
           architecture=${TARGET_ARCH}
           workflow_run=${GITHUB_RUN_ID}
           EOF
@@ -205,11 +300,41 @@ jobs:
           path: |
             image-sbom-${{ matrix.arch }}.raw.spdx.json
             cloudattack-image-${{ matrix.arch }}.tar
+            container-build-identity.json
+            container-image-before-${{ matrix.arch }}.json
+            container-image-pre-scan-${{ matrix.arch }}.json
+            container-image-post-scan-${{ matrix.arch }}.json
+            container-image-after-${{ matrix.arch }}.json
+            container-runtime-identities-${{ matrix.arch }}.json
+            container-diagnostic-context-${{ matrix.arch }}.json
+            container-identity-${{ matrix.arch }}.json
             container-diagnostic-${{ matrix.arch }}.txt
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Upload diagnostic preflight evidence
+        if: ${{ inputs.diagnostic-only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostic-container-${{ matrix.arch }}
+          path: |
+            cloudattack-image-${{ matrix.arch }}.tar
+            image-sbom-${{ matrix.arch }}.spdx.json
+            image-sbom-${{ matrix.arch }}.raw.spdx.json
+            container-image-${{ matrix.arch }}.json
+            container-identity-${{ matrix.arch }}.json
+            container-image-before-${{ matrix.arch }}.json
+            container-image-pre-scan-${{ matrix.arch }}.json
+            container-image-post-scan-${{ matrix.arch }}.json
+            container-image-after-${{ matrix.arch }}.json
+            container-runtime-identities-${{ matrix.arch }}.json
+            container-diagnostic-context-${{ matrix.arch }}.json
+            container-build-identity.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload immutable qualified image and SBOM evidence
+        if: ${{ !inputs.diagnostic-only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualified-container-${{ matrix.arch }}
@@ -218,6 +343,12 @@ jobs:
             image-sbom-${{ matrix.arch }}.spdx.json
             image-sbom-${{ matrix.arch }}.raw.spdx.json
             container-image-${{ matrix.arch }}.json
+            container-identity-${{ matrix.arch }}.json
+            container-image-before-${{ matrix.arch }}.json
+            container-image-pre-scan-${{ matrix.arch }}.json
+            container-image-post-scan-${{ matrix.arch }}.json
+            container-image-after-${{ matrix.arch }}.json
+            container-runtime-identities-${{ matrix.arch }}.json
           if-no-files-found: error
           retention-days: 30
 
@@ -297,9 +428,7 @@ jobs:
             --revision "${{ steps.release.outputs.revision }}"
           for arch in amd64 arm64; do
             docker load --input "container-images/cloudattack-image-$arch.tar"
-            expected_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["image_id"])' "container-images/container-image-$arch.json")"
-            actual_id="$(docker image inspect "cloudattack:qualified-$arch" --format '{{.Id}}')"
-            test "$actual_id" = "$expected_id"
+            python scripts/container_image_identity.py verify-loaded --directory container-images --architecture "$arch"
           done
 
       - name: Set up Buildx
@@ -341,10 +470,10 @@ jobs:
             docker tag "cloudattack:qualified-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"
             docker push "$ghcr_ref:$RELEASE_TAG-$arch"
             docker push "$dockerhub_ref:$RELEASE_TAG-$arch"
-            expected_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["image_id"])' "container-images/container-image-$arch.json")"
+            expected_config="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["config_digest"])' "container-images/container-identity-$arch.json")"
             for ref in "$ghcr_ref:$RELEASE_TAG-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"; do
               remote_config="$(docker buildx imagetools inspect --raw "$ref" | python -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')"
-              test "$remote_config" = "$expected_id"
+              test "$remote_config" = "$expected_config"
             done
           done
           docker buildx imagetools create --tag "$ghcr_ref:$RELEASE_TAG" \

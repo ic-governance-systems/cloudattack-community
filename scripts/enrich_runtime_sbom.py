@@ -149,6 +149,7 @@ def verify_container_image_package(
     image_reference: str,
     architecture: str,
     executable_sha256: str,
+    expected_image_digests: set[str] | None = None,
 ) -> dict:
     """Validate Syft's container root package without treating it as the app alias."""
     if architecture not in ("amd64", "arm64") or image_reference != f"cloudattack:qualified-{architecture}":
@@ -178,6 +179,9 @@ def verify_container_image_package(
     if len(scanner_checksums) != 1 or not isinstance(scanner_checksums[0], str) or len(scanner_checksums[0]) != 64 or any(character not in "0123456789abcdef" for character in scanner_checksums[0]):
         raise ValueError("scanner container package digest is missing or malformed")
     scanner_digest = scanner_checksums[0]
+    scanner_image_digest = f"sha256:{scanner_digest}"
+    if expected_image_digests is not None and scanner_image_digest not in expected_image_digests:
+        raise ValueError("scanner container package digest has no verified relationship to the built image")
     expected_purl = f"pkg:oci/cloudattack@sha256%3A{scanner_digest}?arch={architecture}&tag=qualification"
     if not isinstance(refs, list) or not any(
         item.get("referenceType") == "purl"
@@ -258,10 +262,10 @@ def verify_container_image_package(
         raise ValueError("container SBOM scanner provenance is malformed")
     if "Tool: syft-1.57.2" not in creators:
         raise ValueError("container SBOM scanner identity is missing or unexpected")
-    return {"container_spdx_id": container_id, "application_spdx_id": app_id, "image_reference": image_reference, "scanner_image_digest": "sha256:" + scanner_digest, "executable_sha256": executable_sha256}
+    return {"container_spdx_id": container_id, "application_spdx_id": app_id, "image_reference": image_reference, "scanner_image_digest": scanner_image_digest, "executable_sha256": executable_sha256}
 
 
-def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: Path, version: str, revision: str, go_version: str, image_digest: str | None = None, image_reference: str | None = None, image_architecture: str | None = None, executable_path: Path | None = None) -> dict:
+def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: Path, version: str, revision: str, go_version: str, image_digest: str | None = None, image_reference: str | None = None, image_architecture: str | None = None, executable_path: Path | None = None, image_identity_path: Path | None = None) -> dict:
     raw_bytes = raw_path.read_bytes()
     document = json.loads(raw_bytes)
     if not isinstance(document, dict):
@@ -294,9 +298,15 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
     app["licenseDeclared"] = CLOUDATTACK_LICENSE
     app["licenseConcluded"] = CLOUDATTACK_LICENSE
     container_evidence = None
-    if any(value is not None for value in (image_digest, image_reference, image_architecture, executable_path)):
-        if not all(value is not None for value in (image_digest, image_reference, image_architecture, executable_path)):
-            raise ValueError("container image identity requires image digest, reference, architecture, and executable")
+    if any(value is not None for value in (image_digest, image_reference, image_architecture, executable_path, image_identity_path)):
+        if not all(value is not None for value in (image_digest, image_reference, image_architecture, executable_path, image_identity_path)):
+            raise ValueError("container identity requires config digest, reference, architecture, executable, and typed identity evidence")
+        image_identity = json.loads(image_identity_path.read_text(encoding="utf-8"))
+        if not isinstance(image_identity, dict) or image_identity.get("config_digest") != image_digest:
+            raise ValueError("typed container identity does not match the archive config digest")
+        scanner_image_digests = image_identity.get("scanner_image_digests")
+        if not isinstance(scanner_image_digests, list) or not scanner_image_digests:
+            raise ValueError("typed container identity has no verified scanner digest relationships")
         executable_sha256 = sha256(executable_path)
         image_executable_sha256 = inspect_saved_image(
             archive_path, image_reference, image_digest, version, revision, image_architecture
@@ -309,6 +319,7 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             image_reference=image_reference,
             architecture=image_architecture,
             executable_sha256=executable_sha256,
+            expected_image_digests=set(scanner_image_digests),
         )
         # The package named "cloudattack" is Syft's OCI image root (purpose
         # CONTAINER, version "qualification"), not an executable alias. Keep
@@ -352,7 +363,7 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             f"Syft image-root digest: {container_evidence['scanner_image_digest'] if container_evidence else 'not applicable'}; "
             f"unaltered scanner SBOM SHA-256: {raw_digest}. "
             "yaml.v3 uses file-scoped MIT and Apache-2.0 terms as documented by upstream v3.0.1."
-            + (" The scanner's OCI container root package was validated as the SPDX-described image root, with its scanner digest/PURL and architecture/tag retained, its relationship to the application verified, and the saved image config digest, OCI identity labels, architecture, and executable checksum independently checked; scanner version and aggregate licence fields were preserved." if container_evidence else "")
+            + (" The scanner's OCI container root package was validated as the SPDX-described image root and its scanner digest was required to match a typed Buildx/Docker image identity; the saved archive config digest, descriptor, layers, OCI identity labels, architecture, and executable checksum were independently checked; scanner version and aggregate licence fields were preserved." if container_evidence else "")
             + (" The CPE-derived cloudattack package alias was mapped to the verified application version and LicenseRef." if app_aliases and not container_evidence else "")
         ),
     })
@@ -378,9 +389,10 @@ def main() -> None:
     parser.add_argument("--image-reference")
     parser.add_argument("--image-architecture", choices=("amd64", "arm64"))
     parser.add_argument("--executable", type=Path)
+    parser.add_argument("--image-identity", type=Path)
     args = parser.parse_args()
     try:
-        evidence = enrich(args.raw, args.output, args.license, args.archive, args.version, args.revision, args.go_version, args.image_digest, args.image_reference, args.image_architecture, args.executable)
+        evidence = enrich(args.raw, args.output, args.license, args.archive, args.version, args.revision, args.go_version, args.image_digest, args.image_reference, args.image_architecture, args.executable, args.image_identity)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         raise SystemExit(f"runtime SBOM qualification failed: {error}") from None
     print(json.dumps(evidence, sort_keys=True))

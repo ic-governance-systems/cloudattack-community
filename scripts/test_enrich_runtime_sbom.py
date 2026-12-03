@@ -26,6 +26,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.license = self.directory / "LICENSE"
         self.archive = self.directory / "archive.tar.gz"
         self.binary = self.directory / "cloudattack"
+        self.image_identity = self.directory / "container-identity.json"
         self.license.write_text("custom community terms\n", encoding="utf-8")
         self.archive.write_bytes(b"qualified archive")
         self.binary.write_bytes(b"exact qualified cloudattack executable")
@@ -79,6 +80,11 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
                 info.size = len(content)
                 image.addfile(info, io.BytesIO(content))
         self.image_digest = f"sha256:{config_hex}"
+        self.image_identity.write_text(json.dumps({
+            "schema_version": 1,
+            "config_digest": self.image_digest,
+            "scanner_image_digests": [self.image_digest, f"sha256:{RC4_SYFT_CONTAINER_DIGEST}"],
+        }), encoding="utf-8")
         self.document["packages"][0]["versionInfo"] = app_version
         self.document["packages"][0]["externalRefs"] = [{
             "referenceCategory": "PACKAGE-MANAGER",
@@ -126,6 +132,7 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
             self.image_reference,
             self.architecture,
             self.binary,
+            self.image_identity,
         )
 
     def tearDown(self) -> None:
@@ -211,6 +218,16 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PURL does not match"):
             self.enrich_container()
 
+    def test_rejects_scanner_image_digest_without_a_typed_build_relationship(self) -> None:
+        self.prepare_container_sbom()
+        self.image_identity.write_text(json.dumps({
+            "schema_version": 1,
+            "config_digest": self.image_digest,
+            "scanner_image_digests": [self.image_digest],
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no verified relationship"):
+            self.enrich_container()
+
     def test_rejects_missing_container_identity_relationship(self) -> None:
         self.prepare_container_sbom()
         self.document["relationships"] = [item for item in self.document["relationships"] if item["relationshipType"] != "DESCRIBES"]
@@ -257,8 +274,14 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.assertIn("if: ${{ failure() }}", diagnostic_step)
         self.assertIn("image-sbom-${{ matrix.arch }}.raw.spdx.json", diagnostic_step)
         self.assertIn("cloudattack-image-${{ matrix.arch }}.tar", diagnostic_step)
+        self.assertIn("container-image-before-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-image-after-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-runtime-identities-${{ matrix.arch }}.json", diagnostic_step)
+        self.assertIn("container-build-identity.json", diagnostic_step)
         self.assertIn("container-diagnostic-${{ matrix.arch }}.txt", diagnostic_step)
         self.assertIn("retention-days: 7", diagnostic_step)
+        self.assertIn("Upload diagnostic preflight evidence", workflow)
+        self.assertIn("diagnostic-container-${{ matrix.arch }}", workflow)
 
 
 if __name__ == "__main__":
