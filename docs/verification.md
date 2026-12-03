@@ -2,6 +2,16 @@
 
 Use the release manifest to confirm version, source revision, target platform, archive filename, SHA-256 digest, SBOM filename, applicable licence, and the third-party notice digest. Verify each archive before extraction.
 
+Release manifests identify the Community licence using the repository-specific
+SPDX `LicenseRef-CloudAttack-Community-1.0`. They enumerate the shipped
+runtime components: CloudAttack itself, the Go standard library/runtime, and
+`gopkg.in/yaml.v3` v3.0.1. The YAML component retains its mixed `MIT AND
+Apache-2.0` obligations. Each archive has a raw Syft SPDX document and a
+separate licence-reviewed SPDX document. The reviewed document records the
+source revision, archive digest, and raw SBOM digest; the raw scanner output is
+preserved unchanged. These identifiers describe the current custom Community
+licence and do not indicate an MPL, MIT, or Apache licence for CloudAttack.
+
 ## SHA-256 checksums
 
 Linux:

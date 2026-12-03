@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from release_assets import write_checksums
+from enrich_runtime_sbom import CLOUDATTACK_LICENSE, enrich
 
 
 PLATFORMS = [
@@ -61,14 +62,26 @@ def main() -> None:
     for document in DOCS:
         shutil.copy2(Path(document), dist / Path(document).name)
     (dist / "CHANGELOG.md").write_text(changelog(args.tag), encoding="utf-8", newline="\n")
+    toolchain = subprocess.check_output(["go", "env", "GOVERSION"], text=True).strip()
+    go_version = toolchain.removeprefix("go")
+    runtime_components = [
+        {"name": "CloudAttack Community Edition", "version": args.version, "license": CLOUDATTACK_LICENSE, "category": "runtime"},
+        {"name": "Go standard library and runtime", "version": toolchain, "license": "BSD-3-Clause", "category": "runtime"},
+        {"name": "gopkg.in/yaml.v3", "version": "v3.0.1", "license": "MIT AND Apache-2.0", "category": "runtime"},
+    ]
 
     artifacts = []
     for goos, goarch, suffix in PLATFORMS:
         name = f"cloudattack_{args.version}_{goos}_{goarch}.{suffix}"
         path = dist / name
+        raw_sbom = dist / f"{name}.raw.spdx.json"
         sbom = dist / f"{name}.sbom.spdx.json"
-        if not path.is_file() or not sbom.is_file():
+        if not path.is_file() or not raw_sbom.is_file():
             raise SystemExit(f"missing qualified release archive or SBOM for {goos}/{goarch}")
+        try:
+            sbom_evidence = enrich(raw_sbom, sbom, Path("LICENSE"), path, args.version, args.revision, go_version)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            raise SystemExit(f"runtime SBOM qualification failed for {goos}/{goarch}: {error}") from None
         artifacts.append({
             "filename": name,
             "operating_system": goos,
@@ -80,7 +93,11 @@ def main() -> None:
             "third_party_notices_sha256": sha256(Path("THIRD_PARTY_NOTICES.md")),
             "sbom_filename": sbom.name,
             "sbom_sha256": sha256(sbom),
+            "raw_sbom_filename": raw_sbom.name,
+            "raw_sbom_sha256": sha256(raw_sbom),
+            "sbom_subject_sha256": sbom_evidence["artifact_sha256"],
             "build_revision": args.revision,
+            "license_spdx_id": CLOUDATTACK_LICENSE,
         })
 
     compatibility = {
@@ -88,6 +105,8 @@ def main() -> None:
         "engine_version": args.version,
         "source_revision": args.revision,
         "report_schema": "1.2",
+        "license_spdx_id": CLOUDATTACK_LICENSE,
+        "runtime_components": runtime_components,
         "sarif_version": "2.1.0",
         "repository_config_version": 1,
         "baseline_schema_version": "1.0",
@@ -104,6 +123,8 @@ def main() -> None:
         "source_revision": args.revision,
         "tag": args.tag,
         "license": "CloudAttack Community License 1.0",
+        "license_spdx_id": CLOUDATTACK_LICENSE,
+        "runtime_components": runtime_components,
         "license_file": "LICENSE",
         "third_party_notices": "THIRD_PARTY_NOTICES.md",
         "third_party_notices_sha256": sha256(Path("THIRD_PARTY_NOTICES.md")),

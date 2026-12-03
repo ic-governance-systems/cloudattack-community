@@ -22,22 +22,81 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_license_notices(archive: Path) -> None:
-    expected = {name: Path(name).read_bytes() for name in ("LICENSE", "THIRD_PARTY_NOTICES.md")}
+def verify_archive_checksum(archive: Path, checksum_file: Path) -> None:
+    checksums = {}
+    for line in checksum_file.read_text(encoding="ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^/\\]+)", line)
+        if not match or match.group(2) in checksums:
+            raise SystemExit("release checksum manifest is malformed or contains duplicate names")
+        checksums[match.group(2)] = match.group(1)
+    if checksums.get(archive.name) != sha256(archive):
+        raise SystemExit(f"SHA-256 verification failed for {archive.name}")
+
+
+MAX_NOTICE_SIZE = 2 * 1024 * 1024
+
+
+def normalize_text_line_endings(content: bytes) -> bytes:
+    normalized = content.replace(b"\r\n", b"\n")
+    if b"\r" in normalized:
+        raise ValueError("licence and notice files contain unsupported bare CR line endings")
+    return normalized
+
+
+def canonical_git_blob(revision: str, name: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("release revision must be a full lowercase Git commit hash")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    if head != revision:
+        raise ValueError("checked out source revision does not match the release revision")
+    return subprocess.run(
+        ["git", "cat-file", "blob", f"{revision}:{name}"], check=True, capture_output=True
+    ).stdout
+
+
+def verify_license_notices(archive: Path, revision: str | None = None) -> None:
+    revision = revision or subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    try:
+        expected = {name: normalize_text_line_endings(canonical_git_blob(revision, name)) for name in ("LICENSE", "THIRD_PARTY_NOTICES.md")}
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        raise SystemExit(f"could not verify canonical licence files for {revision}: {error}") from None
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as package:
             for name, content in expected.items():
-                matches = [item for item in package.infolist() if item.filename == name and not item.is_dir()]
-                if len(matches) != 1 or matches[0].file_size > 2 * 1024 * 1024 or package.read(matches[0]) != content:
+                matches = [item for item in package.infolist() if item.filename == name]
+                if len(matches) != 1 or matches[0].file_size > 2 * 1024 * 1024:
+                    raise SystemExit(f"release archive does not contain the expected {name}")
+                item = matches[0]
+                file_type = (item.external_attr >> 16) & 0o170000
+                if item.is_dir() or file_type not in {0, 0o100000}:
+                    raise SystemExit(f"release archive does not contain a regular {name}")
+                with package.open(item) as stream:
+                    archived = stream.read(MAX_NOTICE_SIZE + 1)
+                if len(archived) > MAX_NOTICE_SIZE:
+                    raise SystemExit(f"release archive {name} exceeds the size limit")
+                try:
+                    archived_content = normalize_text_line_endings(archived)
+                except ValueError as error:
+                    raise SystemExit(f"release archive {name} has invalid line endings: {error}") from None
+                if archived_content != content:
                     raise SystemExit(f"release archive does not contain the expected {name}")
         return
     with tarfile.open(archive, "r:gz") as package:
         for name, content in expected.items():
-            matches = [item for item in package.getmembers() if item.name == name and item.isfile()]
+            matches = [item for item in package.getmembers() if item.name == name]
             if len(matches) != 1 or matches[0].size > 2 * 1024 * 1024:
                 raise SystemExit(f"release archive does not contain the expected {name}")
+            if not matches[0].isfile():
+                raise SystemExit(f"release archive does not contain a regular {name}")
             stream = package.extractfile(matches[0])
-            if stream is None or stream.read(2 * 1024 * 1024 + 1) != content:
+            archived = stream.read(MAX_NOTICE_SIZE + 1) if stream is not None else b""
+            if stream is None or len(archived) > MAX_NOTICE_SIZE:
+                raise SystemExit(f"release archive {name} is unreadable or exceeds the size limit")
+            try:
+                archived_content = normalize_text_line_endings(archived)
+            except ValueError as error:
+                raise SystemExit(f"release archive {name} has invalid line endings: {error}") from None
+            if archived_content != content:
                 raise SystemExit(f"release archive does not contain the expected {name}")
 
 
@@ -52,14 +111,8 @@ def main() -> None:
     args = parser.parse_args()
     suffix = "zip" if args.os == "windows" else "tar.gz"
     archive = args.dist / f"cloudattack_{args.version}_{args.os}_{args.arch}.{suffix}"
-    checksums = {}
-    for line in (args.dist / "checksums.txt").read_text(encoding="ascii").splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([^/\\]+)", line)
-        if match:
-            checksums[match.group(2)] = match.group(1)
-    if checksums.get(archive.name) != sha256(archive):
-        raise SystemExit(f"SHA-256 verification failed for {archive.name}")
-    verify_license_notices(archive)
+    verify_archive_checksum(archive, args.dist / "checksums.txt")
+    verify_license_notices(archive, args.revision)
 
     with tempfile.TemporaryDirectory(prefix="cloudattack-native-") as temp_name:
         temp = Path(temp_name)

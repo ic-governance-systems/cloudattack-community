@@ -12,6 +12,7 @@ docker_args=(--rm --network none --read-only --cap-drop=ALL --security-opt no-ne
 test "$(docker image inspect "$image" --format '{{.Config.User}}')" = "65532:65532"
 test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$expected_version"
 test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$expected_revision"
+test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}')" = "LicenseRef-CloudAttack-Community-1.0"
 version_output="$(docker run "${docker_args[@]}" "$image" version)"
 python -c 'import re,sys; version,revision,output=sys.argv[1:]; pattern=r"cloudattack version "+re.escape(version)+r" \(revision "+re.escape(revision)+r", built [^)]+\)"; raise SystemExit(0 if re.fullmatch(pattern, output) else 1)' "$expected_version" "$expected_revision" "$version_output"
 

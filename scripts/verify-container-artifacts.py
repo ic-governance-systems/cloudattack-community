@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+from enrich_runtime_sbom import CLOUDATTACK_LICENSE, GO_LICENSE, YAML_LICENSE
+
 
 ARCHITECTURES = ("amd64", "arm64")
 
@@ -28,10 +30,14 @@ def verify(directory: Path, release_tag: str, revision: str) -> dict[str, dict]:
     for architecture in ARCHITECTURES:
         record_path = directory / f"container-image-{architecture}.json"
         record = json.loads(record_path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError(f"{architecture} image qualification record must be an object")
         archive_name = f"cloudattack-image-{architecture}.tar"
         sbom_name = f"image-sbom-{architecture}.spdx.json"
+        raw_sbom_name = f"image-sbom-{architecture}.raw.spdx.json"
         archive = directory / archive_name
         sbom = directory / sbom_name
+        raw_sbom = directory / raw_sbom_name
         expected = {
             "schema_version": 1,
             "release_tag": release_tag,
@@ -40,6 +46,8 @@ def verify(directory: Path, release_tag: str, revision: str) -> dict[str, dict]:
             "image_reference": f"cloudattack:qualified-{architecture}",
             "image_archive": archive_name,
             "sbom_file": sbom_name,
+            "raw_sbom_file": raw_sbom_name,
+            "license_spdx_id": CLOUDATTACK_LICENSE,
         }
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError(f"{architecture} image qualification identity is inconsistent")
@@ -49,9 +57,56 @@ def verify(directory: Path, release_tag: str, revision: str) -> dict[str, dict]:
             raise ValueError(f"{architecture} saved image digest mismatch")
         if not sbom.is_file() or sha256(sbom) != record.get("sbom_sha256"):
             raise ValueError(f"{architecture} SBOM digest mismatch")
+        if not raw_sbom.is_file() or sha256(raw_sbom) != record.get("raw_sbom_sha256"):
+            raise ValueError(f"{architecture} raw scanner SBOM digest mismatch")
         sbom_document = json.loads(sbom.read_text(encoding="utf-8"))
+        raw_document = json.loads(raw_sbom.read_text(encoding="utf-8"))
+        if not isinstance(sbom_document, dict) or not isinstance(raw_document, dict):
+            raise ValueError(f"{architecture} SBOM documents must be objects")
         if not isinstance(sbom_document, dict) or sbom_document.get("spdxVersion") != "SPDX-2.3" or not sbom_document.get("SPDXID"):
             raise ValueError(f"{architecture} SBOM is not a valid SPDX JSON document")
+        if not isinstance(raw_document, dict) or raw_document.get("spdxVersion") != "SPDX-2.3" or not raw_document.get("SPDXID"):
+            raise ValueError(f"{architecture} raw scanner SBOM is not a valid SPDX JSON document")
+        sbom_packages = sbom_document.get("packages")
+        raw_packages = raw_document.get("packages")
+        if not isinstance(sbom_packages, list) or not isinstance(raw_packages, list) or any(not isinstance(item, dict) for item in sbom_packages + raw_packages):
+            raise ValueError(f"{architecture} SBOM package inventory is missing or malformed")
+        packages = {item.get("name"): item for item in sbom_packages}
+        required = {
+            "cloudattack-community": (CLOUDATTACK_LICENSE, CLOUDATTACK_LICENSE),
+            "gopkg.in/yaml.v3": (YAML_LICENSE, YAML_LICENSE),
+            "stdlib": (GO_LICENSE, GO_LICENSE),
+        }
+        if any(name not in packages or (packages[name].get("licenseDeclared"), packages[name].get("licenseConcluded")) != licenses for name, licenses in required.items()):
+            raise ValueError(f"{architecture} container SBOM runtime licence metadata is incomplete")
+        expected_version = release_tag.removeprefix("v")
+        aliases = [item for item in sbom_packages if item.get("name") == "cloudattack"]
+        if len(aliases) > 1 or any(
+            item.get("versionInfo") != f"v{expected_version}"
+            or item.get("licenseDeclared") != CLOUDATTACK_LICENSE
+            or item.get("licenseConcluded") != CLOUDATTACK_LICENSE
+            for item in aliases
+        ):
+            raise ValueError(f"{architecture} container SBOM alias has unknown or inconsistent licence/version metadata")
+        for name, version in (("cloudattack-community", f"v{expected_version}"), ("gopkg.in/yaml.v3", "v3.0.1")):
+            raw_matches = [item for item in raw_packages if item.get("name") == name]
+            if len(raw_matches) != 1 or raw_matches[0].get("versionInfo") != version or packages[name].get("versionInfo") != version:
+                raise ValueError(f"{architecture} raw and reviewed SBOM identity differs for {name}")
+        raw_go = [item for item in raw_packages if item.get("name") == "stdlib"]
+        if len(raw_go) != 1 or raw_go[0].get("versionInfo") != packages["stdlib"].get("versionInfo"):
+            raise ValueError(f"{architecture} raw and reviewed SBOM Go runtime versions differ")
+        licensing_info = [item for item in sbom_document.get("hasExtractedLicensingInfos", []) if item.get("licenseId") == CLOUDATTACK_LICENSE]
+        if len(licensing_info) != 1 or licensing_info[0].get("extractedText") != Path("LICENSE").read_text(encoding="utf-8"):
+            raise ValueError(f"{architecture} custom Community licence text is missing from the SBOM")
+        annotations = sbom_document.get("annotations", [])
+        if not any(
+            record["source_revision"] in item.get("comment", "")
+            and record["image_id"] in item.get("comment", "")
+            and record["image_archive_sha256"] in item.get("comment", "")
+            and record["raw_sbom_sha256"] in item.get("comment", "")
+            for item in annotations
+        ):
+            raise ValueError(f"{architecture} container SBOM is not correlated to source, image, image archive, and raw SBOM")
         verified[architecture] = record
     return verified
 

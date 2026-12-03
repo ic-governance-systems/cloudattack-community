@@ -42,6 +42,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Go for independent release executable verification
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
       - name: Confirm the candidate artifact came from a successful tagged release run
         id: release
         shell: bash
@@ -85,7 +90,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
-        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified --verify-build-identity
 
       - name: Extract the verified Linux engine executable
         env:
@@ -118,7 +123,7 @@ jobs:
         with:
           image: cloudattack:qualification
           format: spdx-json
-          output-file: image-sbom-${{ matrix.arch }}.spdx.json
+          output-file: image-sbom-${{ matrix.arch }}.raw.spdx.json
           upload-artifact: false
           upload-release-assets: false
           dependency-snapshot: false
@@ -147,8 +152,15 @@ jobs:
           docker tag cloudattack:qualification "$image_ref"
           image_id="$(docker image inspect "$image_ref" --format '{{.Id}}')"
           image_archive="cloudattack-image-$TARGET_ARCH.tar"
+          raw_sbom="image-sbom-$TARGET_ARCH.raw.spdx.json"
           sbom_file="image-sbom-$TARGET_ARCH.spdx.json"
           docker save --output "$image_archive" "$image_ref"
+          go_version="$(python -c 'import json; d=json.load(open("dist/release-manifest.json", encoding="utf-8")); print(next(x["version"] for x in d["runtime_components"] if x["name"] == "Go standard library and runtime").removeprefix("go"))')"
+          python scripts/enrich_runtime_sbom.py \
+            --raw "$raw_sbom" --output "$sbom_file" --license LICENSE \
+            --archive "$image_archive" --version "${RELEASE_TAG#v}" \
+            --revision "$RELEASE_REVISION" --go-version "$go_version" \
+            --image-digest "$image_id"
           cat > "container-image-$TARGET_ARCH.json" <<EOF
           {
             "schema_version": 1,
@@ -160,7 +172,10 @@ jobs:
             "image_archive": "$image_archive",
             "image_archive_sha256": "$(sha256sum "$image_archive" | cut -d ' ' -f 1)",
             "sbom_file": "$sbom_file",
-            "sbom_sha256": "$(sha256sum "$sbom_file" | cut -d ' ' -f 1)"
+            "sbom_sha256": "$(sha256sum "$sbom_file" | cut -d ' ' -f 1)",
+            "raw_sbom_file": "$raw_sbom",
+            "raw_sbom_sha256": "$(sha256sum "$raw_sbom" | cut -d ' ' -f 1)",
+            "license_spdx_id": "LicenseRef-CloudAttack-Community-1.0"
           }
           EOF
 
@@ -171,6 +186,7 @@ jobs:
           path: |
             cloudattack-image-${{ matrix.arch }}.tar
             image-sbom-${{ matrix.arch }}.spdx.json
+            image-sbom-${{ matrix.arch }}.raw.spdx.json
             container-image-${{ matrix.arch }}.json
           if-no-files-found: error
           retention-days: 30
@@ -364,8 +380,12 @@ jobs:
           cd container-images
           amd64_sbom="image-sbom-amd64.spdx.json"
           arm64_sbom="image-sbom-arm64.spdx.json"
+          amd64_raw_sbom="image-sbom-amd64.raw.spdx.json"
+          arm64_raw_sbom="image-sbom-arm64.raw.spdx.json"
           amd64_sbom_digest="$(sha256sum "$amd64_sbom" | cut -d ' ' -f 1)"
           arm64_sbom_digest="$(sha256sum "$arm64_sbom" | cut -d ' ' -f 1)"
+          amd64_raw_sbom_digest="$(sha256sum "$amd64_raw_sbom" | cut -d ' ' -f 1)"
+          arm64_raw_sbom_digest="$(sha256sum "$arm64_raw_sbom" | cut -d ' ' -f 1)"
           cat > container-release-manifest.json <<EOF
           {
             "schema_version": 1,
@@ -381,15 +401,16 @@ jobs:
               "docker.io/${DOCKERHUB_USERNAME}/cloudattack-community": "${DOCKERHUB_DIGEST}"
             },
             "image_sboms": [
-              {"platform": "linux/amd64", "file": "${amd64_sbom}", "sha256": "${amd64_sbom_digest}"},
-              {"platform": "linux/arm64", "file": "${arm64_sbom}", "sha256": "${arm64_sbom_digest}"}
+              {"platform": "linux/amd64", "file": "${amd64_sbom}", "sha256": "${amd64_sbom_digest}", "raw_file": "${amd64_raw_sbom}", "raw_sha256": "${amd64_raw_sbom_digest}"},
+              {"platform": "linux/arm64", "file": "${arm64_sbom}", "sha256": "${arm64_sbom_digest}", "raw_file": "${arm64_raw_sbom}", "raw_sha256": "${arm64_raw_sbom_digest}"}
             ],
             "license": "CloudAttack Community License 1.0",
+            "license_spdx_id": "LicenseRef-CloudAttack-Community-1.0",
             "license_file": "LICENSE",
             "third_party_notices": "THIRD_PARTY_NOTICES.md",
             "third_party_notices_sha256": "$(sha256sum ../dist/THIRD_PARTY_NOTICES.md | cut -d ' ' -f 1)"
           }
           EOF
-          sha256sum "$amd64_sbom" "$arm64_sbom" container-release-manifest.json > container-checksums.txt
+          sha256sum "$amd64_sbom" "$arm64_sbom" "$amd64_raw_sbom" "$arm64_raw_sbom" container-release-manifest.json > container-checksums.txt
           gh release upload "$RELEASE_TAG" \
-            "$amd64_sbom" "$arm64_sbom" container-release-manifest.json container-checksums.txt
+            "$amd64_sbom" "$arm64_sbom" "$amd64_raw_sbom" "$arm64_raw_sbom" container-release-manifest.json container-checksums.txt

@@ -50,7 +50,7 @@ sboms:
   - id: archive-sbom
     artifacts: archive
     documents:
-      - "${artifact}.sbom.spdx.json"
+      - "${artifact}.raw.spdx.json"
     cmd: syft
     args:
       - "$artifact"
