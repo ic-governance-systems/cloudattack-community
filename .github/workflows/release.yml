@@ -24,6 +24,8 @@ jobs:
   build:
     if: ${{ !inputs.publish }}
     runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     outputs:
       tag: ${{ steps.validate-tag.outputs.tag }}
       version: ${{ steps.validate-tag.outputs.version }}
@@ -95,6 +97,25 @@ jobs:
         env:
           SYFT_COMMAND: ${{ steps.syft.outputs.cmd }}
         run: dirname "$SYFT_COMMAND" >> "$GITHUB_PATH"
+
+      - name: Verify release workspace is clean
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ steps.validate-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+          actual_revision="$(git rev-parse HEAD)"
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Release source revision changed: expected $EXPECTED_REVISION, found $actual_revision" >&2
+            exit 1
+          fi
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Release workspace contains modified or untracked files before GoReleaser:" >&2
+            printf '%s\n' "$status" >&2
+            exit 1
+          fi
+          echo "Release workspace is clean at $actual_revision"
 
       - name: Build versioned release archives and SBOMs
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
