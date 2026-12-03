@@ -97,7 +97,7 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
             raise ValueError(f"{architecture} legacy image ID/config digest comparison evidence is inconsistent")
         if record.get("docker_image_id_kind") != image_id_kind:
             raise ValueError(f"{architecture} Docker image ID kind differs from its qualification record")
-        known_digests = set(identity.get("scanner_image_digests", []))
+        known_digests = set(identity.get("runtime_image_digests", []))
         if not {config_digest, descriptor["digest"], image_id}.issubset(known_digests):
             raise ValueError(f"{architecture} scanner digest allowlist omits a typed image identity")
         if image_id_kind == "config" and image_id != config_digest:
@@ -200,7 +200,7 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
         with tarfile.open(archive, "r:") as image:
             archive_names = set(index_tar_members(image))
         if "oci-layout" in archive_names or "index.json" in archive_names:
-            archive_details = inspect_oci_archive(archive, config_digest, expected_version, revision, architecture)
+            archive_details = inspect_oci_archive(archive, config_digest, expected_version, revision, architecture, record["image_reference"])
         else:
             archive_details = inspect_docker_archive(archive, record["image_reference"], config_digest, expected_version, revision, architecture)
         executable_sha256 = archive_details["executable_sha256"]
@@ -220,7 +220,7 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
                     image_reference=record["image_reference"],
                     architecture=architecture,
                     executable_sha256=executable_sha256,
-                    expected_image_digests=known_digests,
+                    verified_image_identity=identity,
                 )
             except ValueError as error:
                 raise ValueError(f"{architecture} {description} SBOM container identity is invalid: {error}") from None

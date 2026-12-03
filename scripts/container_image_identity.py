@@ -228,7 +228,7 @@ def _oci_blob(tar: tarfile.TarFile, members: dict[str, list[tarfile.TarInfo]], d
     return blob_digest, data
 
 
-def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version: str, revision: str, architecture: str) -> dict:
+def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version: str, revision: str, architecture: str, expected_reference: str) -> dict:
     """Validate an OCI image-layout archive and all descriptor relationships."""
     try:
         if archive_path.stat().st_size > MAX_ARCHIVE:
@@ -242,16 +242,37 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version
             index = json.loads(index_bytes)
             if not isinstance(index, dict) or index.get("schemaVersion") != 2 or not isinstance(index.get("manifests"), list):
                 raise ValueError("OCI archive index is invalid")
+            if any(not isinstance(item, dict) for item in index["manifests"]):
+                raise ValueError("OCI archive index contains a malformed descriptor")
+            descriptors = index["manifests"]
             choices = [
-                item for item in index["manifests"]
-                if isinstance(item, dict)
-                and isinstance(item.get("platform"), dict)
+                item for item in descriptors
+                if isinstance(item.get("platform"), dict)
                 and item["platform"].get("architecture") == architecture
                 and item["platform"].get("os") == "linux"
             ]
+            # Docker 28's `docker save` OCI layout can contain a single
+            # platform descriptor without a `platform` extension. In that
+            # unambiguous case, validate the platform from the referenced
+            # manifest's exact config blob below. Never infer a platform when
+            # the root index contains multiple descriptors.
+            if not choices and len(descriptors) == 1 and descriptors[0].get("platform") is None:
+                choices = descriptors
+            elif len(descriptors) > 1 and any(item.get("platform") is None for item in descriptors):
+                raise ValueError("OCI archive index has ambiguous descriptors without platform metadata")
             if len(choices) != 1:
                 raise ValueError("OCI archive must contain exactly one descriptor for the requested platform")
             index_descriptor = choices[0]
+            annotations = index_descriptor.get("annotations") or {}
+            if not isinstance(annotations, dict):
+                raise ValueError("OCI platform descriptor annotations are malformed")
+            expected_tag = expected_reference.rsplit(":", 1)[1]
+            archived_name = annotations.get("io.containerd.image.name")
+            archived_tag = annotations.get("org.opencontainers.image.ref.name")
+            if archived_name is not None and archived_name not in (expected_reference, f"docker.io/library/{expected_reference}"):
+                raise ValueError("OCI archive image-name annotation does not match the selected image reference")
+            if archived_tag is not None and archived_tag != expected_tag:
+                raise ValueError("OCI archive reference-name annotation does not match the selected image tag")
             index_digest, manifest_bytes = _oci_blob(image, members, index_descriptor, MAX_CONFIG)
             if index_descriptor.get("mediaType") not in MANIFEST_TYPES:
                 raise ValueError("OCI platform descriptor does not reference an image manifest")
@@ -293,12 +314,39 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str, version
                     executables.append(executable)
             if observed_diff_ids != expected_diff_ids:
                 raise ValueError("OCI layer DiffIDs do not match the configuration rootfs")
+            docker_manifest_sha256 = None
+            if "manifest.json" in members:
+                docker_manifest_bytes = read_tar_file(image, members, "manifest.json", 1024 * 1024)
+                docker_manifests = json.loads(docker_manifest_bytes)
+                if not isinstance(docker_manifests, list) or len(docker_manifests) != 1 or not isinstance(docker_manifests[0], dict):
+                    raise ValueError("OCI archive compatibility manifest must select exactly one image")
+                docker_manifest = docker_manifests[0]
+                if docker_manifest.get("RepoTags") != [expected_reference]:
+                    raise ValueError("OCI archive compatibility manifest tag does not match the selected image reference")
+                config_path = docker_manifest.get("Config")
+                expected_config_paths = {
+                    f"blobs/sha256/{config_digest.removeprefix('sha256:')}",
+                    f"blobs/sha256/{config_digest.removeprefix('sha256:')}.json",
+                }
+                if config_path not in expected_config_paths:
+                    raise ValueError("OCI archive compatibility manifest config path does not match its config descriptor")
+                docker_layers = docker_manifest.get("Layers")
+                if not isinstance(docker_layers, list) or len(docker_layers) != len(expected_diff_ids) or len(set(docker_layers)) != len(docker_layers):
+                    raise ValueError("OCI archive compatibility manifest layers do not match its config DiffIDs")
+                for layer_path, expected_diff_id in zip(docker_layers, expected_diff_ids):
+                    raw_layer = read_tar_file(image, members, layer_path, MAX_LAYER)
+                    expanded_layer, _ = unpack_layer(raw_layer)
+                    if digest(expanded_layer) != expected_diff_id:
+                        raise ValueError("OCI archive compatibility manifest layer does not match the OCI layer DiffID")
+                docker_manifest_sha256 = digest(docker_manifest_bytes)
             if len(executables) != 1:
                 raise ValueError("OCI image must contain exactly one root /cloudattack executable")
             return {
                 "archive_format": "oci-layout",
                 "archive_sha256": sha256_file(archive_path),
                 "index_sha256": digest(index_bytes),
+                "index_size": len(index_bytes),
+                "docker_compat_manifest_sha256": docker_manifest_sha256,
                 "platform_manifest_digest": index_digest,
                 "platform_manifest_media_type": index_descriptor.get("mediaType"),
                 "config_digest": config_digest,
@@ -347,10 +395,22 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
     if archive.get("os") != "linux" or archive.get("architecture") != architecture:
         raise ValueError("saved archive platform does not match the requested target")
     if archive.get("archive_format") == "oci-layout":
-        if descriptor_type in MANIFEST_TYPES and archive.get("platform_manifest_digest") != descriptor_digest:
-            raise ValueError("OCI archive platform manifest digest does not match the Buildx output descriptor")
-        if descriptor_type in INDEX_TYPES and archive.get("index_sha256") != descriptor_digest:
-            raise ValueError("OCI archive index digest does not match the Buildx output descriptor")
+        # Docker 28 may reserialize BuildKit's OCI manifest into an OCI-layout
+        # index during `docker save`. Keep those descriptor digests typed and
+        # separate; the archive parser verifies index -> manifest -> exact
+        # config/layer blobs, while config digest and ordered DiffIDs bind the
+        # exported image contents to the captured Buildx/Docker image.
+        archive_manifest = _digest(archive.get("platform_manifest_digest"), "OCI archive platform manifest digest")
+        if archive.get("platform_manifest_media_type") not in MANIFEST_TYPES:
+            raise ValueError("OCI archive platform manifest media type is unsupported")
+        if descriptor_type in INDEX_TYPES:
+            archive_index_digest = _digest(archive.get("index_sha256"), "OCI archive index digest")
+            if archive_index_digest != descriptor_digest:
+                raise ValueError("OCI archive index digest does not match the Buildx output index descriptor")
+            if archive.get("index_size") != descriptor.get("size"):
+                raise ValueError("OCI archive index size does not match the Buildx output index descriptor")
+        if descriptor_type in INDEX_TYPES and archive_manifest == descriptor_digest:
+            raise ValueError("OCI archive platform manifest digest is ambiguously reported as the Buildx index digest")
     elif archive.get("archive_format") != "docker-archive":
         raise ValueError("saved container archive format is unsupported")
 
@@ -406,7 +466,7 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
     if descriptor_type in INDEX_TYPES:
         selected_manifest = next(item for item in after["manifests"] if item.get("platform") == f"linux/{architecture}")
         if archive.get("archive_format") == "oci-layout" and selected_manifest.get("digest") != archive.get("platform_manifest_digest"):
-            raise ValueError("Docker selected platform manifest does not match the OCI archive manifest relationship")
+            raise ValueError("OCI archive platform manifest digest does not match the Docker selected platform manifest")
     scanner_identity = {config_digest, descriptor_digest, *identity_ids}
     if selected_manifest:
         platform_manifest_digest = _digest(selected_manifest.get("digest"), "platform manifest digest")
@@ -438,7 +498,7 @@ def validate_image_identity(build_metadata: dict, before: dict, after: dict, arc
         "os": after.get("os"),
         "architecture": after.get("architecture"),
         "archive": archive,
-        "scanner_image_digests": sorted(scanner_identity),
+        "runtime_image_digests": sorted(scanner_identity),
     }
 
 
@@ -568,6 +628,43 @@ def sanitize_build_metadata(source: Path, destination: Path) -> dict:
     return result
 
 
+def build_metadata_diagnostic(source: Path) -> dict:
+    """Describe only allowlisted Buildx identity fields; never retain raw metadata."""
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"readable_json": False, "fields": {}}
+    if not isinstance(raw, dict):
+        return {"readable_json": True, "root_type": type(raw).__name__, "fields": {}}
+    fields = {}
+    for key in ("containerimage.config.digest", "containerimage.digest"):
+        value = raw.get(key)
+        fields[key] = {
+            "present": key in raw,
+            "type": type(value).__name__ if key in raw else "missing",
+            "sha256_valid": isinstance(value, str) and bool(HEX.fullmatch(value)),
+        }
+        if isinstance(value, str) and HEX.fullmatch(value):
+            fields[key]["value"] = value
+    descriptor = raw.get("containerimage.descriptor")
+    fields["containerimage.descriptor"] = {"present": "containerimage.descriptor" in raw, "type": type(descriptor).__name__ if "containerimage.descriptor" in raw else "missing"}
+    if isinstance(descriptor, dict):
+        for key in ("digest", "mediaType", "size"):
+            value = descriptor.get(key)
+            if key == "digest" and isinstance(value, str) and HEX.fullmatch(value):
+                fields["containerimage.descriptor"][key] = value
+            elif key == "mediaType" and value in (MANIFEST_TYPES | INDEX_TYPES):
+                fields["containerimage.descriptor"][key] = value
+            elif key == "size" and isinstance(value, int) and value >= 0:
+                fields["containerimage.descriptor"][key] = value
+        annotations = descriptor.get("annotations")
+        if isinstance(annotations, dict):
+            value = annotations.get("config.digest")
+            if isinstance(value, str) and HEX.fullmatch(value):
+                fields["containerimage.descriptor"]["config.digest"] = value
+    return {"readable_json": True, "root_type": "object", "fields": fields}
+
+
 def load_capture(path: Path) -> tuple[str, dict, dict]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict) or value.get("phase") not in ("before", "pre-scan", "post-scan", "after") or not isinstance(value.get("image"), dict) or not isinstance(value.get("environment"), dict):
@@ -686,7 +783,7 @@ def main() -> None:
         with tarfile.open(archive_path, "r:") as archive:
             names = set(index_tar_members(archive))
         if "oci-layout" in names or "index.json" in names:
-            image_archive = inspect_oci_archive(archive_path, config_digest, args.version, args.revision, args.architecture)
+            image_archive = inspect_oci_archive(archive_path, config_digest, args.version, args.revision, args.architecture, args.image_reference)
         else:
             image_archive = inspect_docker_archive(archive_path, args.image_reference, config_digest, args.version, args.revision, args.architecture)
         if before.get("labels") != after.get("labels") or before.get("user") != after.get("user") or before.get("entrypoint") != after.get("entrypoint"):
@@ -723,7 +820,7 @@ def main() -> None:
         for case, expected_status in required_cases.items():
             item = observed_cases[case]
             runtime_id = _digest(item.get("container_image_id"), f"runtime container ID for {case}")
-            if item.get("exit_code") != expected_status or runtime_id not in identity["scanner_image_digests"]:
+            if item.get("exit_code") != expected_status or runtime_id not in identity["runtime_image_digests"]:
                 raise ValueError(f"runtime container identity for {case} is inconsistent with the tested image or expected status")
         identity["runtime_container_identities"] = runtime_cases
         identity["runtime_identities_sha256"] = sha256_file(args.runtime_identities).removeprefix("sha256:")
@@ -734,6 +831,8 @@ def main() -> None:
         print(json.dumps({"image_id": identity["docker_image_id"], "image_id_kind": identity["docker_image_id_kind"], "config_digest": identity["config_digest"], "descriptor": identity["output_descriptor"], "archive_format": image_archive["archive_format"]}, sort_keys=True))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, json.JSONDecodeError, tarfile.TarError) as error:
         diagnostics["error"] = str(error)
+        if args.command == "sanitize-build-metadata":
+            diagnostics["evidence"]["build_metadata"] = build_metadata_diagnostic(args.input)
         if getattr(args, "output", None):
             try:
                 args.output.write_text(json.dumps(diagnostics, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

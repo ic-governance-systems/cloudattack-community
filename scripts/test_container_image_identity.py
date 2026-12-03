@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from container_image_identity import (
+    build_metadata_diagnostic,
     inspect_docker_archive,
     inspect_oci_archive,
     sanitize_build_metadata,
@@ -187,6 +188,21 @@ class ContainerImageIdentityTests(unittest.TestCase):
         self.assertEqual(safe["containerimage.descriptor"]["annotations"], {"config.digest": self.config_digest})
         self.assertNotIn("secret-looking-context", output.read_text(encoding="utf-8"))
 
+    def test_build_metadata_failure_diagnostic_is_allowlisted(self) -> None:
+        source = self.directory / "buildx-malformed.json"
+        source.write_text(json.dumps({
+            "containerimage.config.digest": None,
+            "containerimage.digest": "sha256:" + "d" * 64,
+            "containerimage.descriptor": {"digest": "sha256:" + "e" * 64, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 512},
+            "buildx.build.provenance": {"credential": "must-not-be-retained"},
+        }), encoding="utf-8")
+        diagnostic = build_metadata_diagnostic(source)
+        encoded = json.dumps(diagnostic)
+        self.assertFalse(diagnostic["fields"]["containerimage.config.digest"]["sha256_valid"])
+        self.assertTrue(diagnostic["fields"]["containerimage.digest"]["sha256_valid"])
+        self.assertNotIn("buildx.build.provenance", encoded)
+        self.assertNotIn("must-not-be-retained", encoded)
+
     def test_rejects_conflicting_buildx_config_annotation(self) -> None:
         metadata = json.loads(json.dumps(self.metadata))
         metadata["containerimage.descriptor"]["annotations"]["config.digest"] = "sha256:" + "f" * 64
@@ -263,10 +279,62 @@ class ContainerImageIdentityTests(unittest.TestCase):
             add_tar_file(archive, f"blobs/sha256/{config_digest.removeprefix('sha256:')}", self.config)
             layer_digest = sha(self.layer)
             add_tar_file(archive, f"blobs/sha256/{layer_digest.removeprefix('sha256:')}", self.layer)
-        result = inspect_oci_archive(oci, config_digest, VERSION, REVISION, ARCH)
+        result = inspect_oci_archive(oci, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
         self.assertEqual(result["platform_manifest_digest"], manifest_digest)
         self.assertEqual(result["config_digest"], config_digest)
         self.assertEqual(result["executable_sha256"], hashlib.sha256(b"verified cloudattack executable").hexdigest())
+
+        # Docker 28 emits an OCI root index with a single descriptor that omits
+        # its platform extension, plus a Docker compatibility manifest. The
+        # platform must come from the referenced config, and the saved tag and
+        # layer paths must agree with that descriptor graph.
+        untyped_index = json.loads(json.dumps(index))
+        untyped_index["manifests"][0].pop("platform")
+        untyped_index_bytes = json.dumps(untyped_index, sort_keys=True, separators=(",", ":")).encode()
+        compat_manifest = [{
+            "Config": f"blobs/sha256/{config_digest.removeprefix('sha256:')}",
+            "RepoTags": [IMAGE_REF],
+            "Layers": [f"blobs/sha256/{sha(self.layer).removeprefix('sha256:')}"],
+        }]
+        compatible_oci = self.directory / "docker-save-oci.tar"
+        with tarfile.open(compatible_oci, "w:") as archive:
+            add_tar_file(archive, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+            add_tar_file(archive, "index.json", untyped_index_bytes)
+            add_tar_file(archive, "manifest.json", json.dumps(compat_manifest, separators=(",", ":")).encode())
+            add_tar_file(archive, f"blobs/sha256/{manifest_digest.removeprefix('sha256:')}", manifest_bytes)
+            add_tar_file(archive, f"blobs/sha256/{config_digest.removeprefix('sha256:')}", self.config)
+            add_tar_file(archive, f"blobs/sha256/{sha(self.layer).removeprefix('sha256:')}", self.layer)
+        compatible = inspect_oci_archive(compatible_oci, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
+        self.assertEqual(compatible["platform_manifest_digest"], manifest_digest)
+        self.assertTrue(compatible["docker_compat_manifest_sha256"])
+        ambiguous_index = {
+            "schemaVersion": 2,
+            "manifests": [
+                untyped_index["manifests"][0],
+                {**index["manifests"][0], "annotations": {"org.opencontainers.image.ref.name": "other"}},
+            ],
+        }
+        ambiguous_archive = self.directory / "ambiguous-index.oci.tar"
+        with tarfile.open(ambiguous_archive, "w:") as archive:
+            add_tar_file(archive, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+            add_tar_file(archive, "index.json", json.dumps(ambiguous_index, separators=(",", ":")).encode())
+            add_tar_file(archive, f"blobs/sha256/{manifest_digest.removeprefix('sha256:')}", manifest_bytes)
+            add_tar_file(archive, f"blobs/sha256/{config_digest.removeprefix('sha256:')}", self.config)
+            add_tar_file(archive, f"blobs/sha256/{sha(self.layer).removeprefix('sha256:')}", self.layer)
+        with self.assertRaisesRegex(ValueError, "ambiguous descriptors"):
+            inspect_oci_archive(ambiguous_archive, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
+
+        wrong_tag_archive = self.directory / "wrong-tag-oci.tar"
+        bad_tag_manifest = [{**compat_manifest[0], "RepoTags": ["cloudattack:other"]}]
+        with tarfile.open(wrong_tag_archive, "w:") as archive:
+            add_tar_file(archive, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+            add_tar_file(archive, "index.json", untyped_index_bytes)
+            add_tar_file(archive, "manifest.json", json.dumps(bad_tag_manifest, separators=(",", ":")).encode())
+            add_tar_file(archive, f"blobs/sha256/{manifest_digest.removeprefix('sha256:')}", manifest_bytes)
+            add_tar_file(archive, f"blobs/sha256/{config_digest.removeprefix('sha256:')}", self.config)
+            add_tar_file(archive, f"blobs/sha256/{sha(self.layer).removeprefix('sha256:')}", self.layer)
+        with self.assertRaisesRegex(ValueError, "compatibility manifest tag"):
+            inspect_oci_archive(wrong_tag_archive, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
 
         manifest_metadata = {
             "containerimage.config.digest": config_digest,
@@ -313,10 +381,23 @@ class ContainerImageIdentityTests(unittest.TestCase):
         self.assertEqual(validated["docker_image_id_kind"], "index")
         self.assertEqual(validated["selected_platform_manifest"]["digest"], manifest_digest)
 
+        wrong_archive_manifest = dict(result, platform_manifest_digest=sha(b"unexpected platform manifest"))
+        with self.assertRaisesRegex(ValueError, "platform manifest digest"):
+            validate_image_identity(
+                index_metadata, json.loads(json.dumps(index_snapshot)), json.loads(json.dumps(index_snapshot)), wrong_archive_manifest,
+                image_reference=self.image_ref, architecture=ARCH,
+            )
+
         bad_index_archive = dict(result, index_sha256=manifest_digest)
         with self.assertRaisesRegex(ValueError, "index digest"):
             validate_image_identity(
                 index_metadata, json.loads(json.dumps(index_snapshot)), json.loads(json.dumps(index_snapshot)), bad_index_archive,
+                image_reference=self.image_ref, architecture=ARCH,
+            )
+        bad_index_size = dict(result, index_size=len(index_bytes) + 1)
+        with self.assertRaisesRegex(ValueError, "index size"):
+            validate_image_identity(
+                index_metadata, json.loads(json.dumps(index_snapshot)), json.loads(json.dumps(index_snapshot)), bad_index_size,
                 image_reference=self.image_ref, architecture=ARCH,
             )
 
@@ -328,7 +409,7 @@ class ContainerImageIdentityTests(unittest.TestCase):
             add_tar_file(output, f"blobs/sha256/{config_digest.removeprefix('sha256:')}", self.config)
             add_tar_file(output, f"blobs/sha256/{layer_digest.removeprefix('sha256:')}", self.layer)
         with self.assertRaisesRegex(ValueError, "descriptor digest and size"):
-            inspect_oci_archive(broken, config_digest, VERSION, REVISION, ARCH)
+            inspect_oci_archive(broken, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
 
 
 if __name__ == "__main__":

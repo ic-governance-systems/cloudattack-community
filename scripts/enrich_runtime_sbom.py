@@ -149,7 +149,7 @@ def verify_container_image_package(
     image_reference: str,
     architecture: str,
     executable_sha256: str,
-    expected_image_digests: set[str] | None = None,
+    verified_image_identity: dict | None = None,
 ) -> dict:
     """Validate Syft's container root package without treating it as the app alias."""
     if architecture not in ("amd64", "arm64") or image_reference != f"cloudattack:qualified-{architecture}":
@@ -168,6 +168,37 @@ def verify_container_image_package(
     if len(containers) != 1:
         raise ValueError("container SBOM must identify exactly one image package")
     container = containers[0]
+    if not isinstance(verified_image_identity, dict):
+        raise ValueError("container SBOM has no verified typed image identity evidence")
+    identity_descriptor = verified_image_identity.get("output_descriptor")
+    identity_archive = verified_image_identity.get("archive")
+    runtime_digests = verified_image_identity.get("runtime_image_digests")
+    config_digest = verified_image_identity.get("config_digest")
+    docker_image_id = verified_image_identity.get("docker_image_id")
+    expected_platform = f"linux/{architecture}"
+    runtime_digest_values_valid = isinstance(runtime_digests, list) and all(
+        isinstance(item, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", item)
+        for item in runtime_digests
+    )
+    if (
+        verified_image_identity.get("image_reference") != image_reference
+        or verified_image_identity.get("platform") != expected_platform
+        or not isinstance(config_digest, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest)
+        or not isinstance(identity_descriptor, dict)
+        or not isinstance(identity_descriptor.get("digest"), str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity_descriptor["digest"])
+        or not isinstance(identity_archive, dict)
+        or identity_archive.get("config_digest") != config_digest
+        or identity_archive.get("os") != "linux"
+        or identity_archive.get("architecture") != architecture
+        or identity_archive.get("executable_sha256") != executable_sha256
+        or not isinstance(docker_image_id, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", docker_image_id)
+        or not runtime_digest_values_valid
+        or not {config_digest, identity_descriptor["digest"], docker_image_id}.issubset(set(runtime_digests))
+    ):
+        raise ValueError("container SBOM image identity does not match the verified config, platform, archive, or executable")
     refs = container.get("externalRefs", [])
     raw_checksums = container.get("checksums", [])
     if not isinstance(raw_checksums, list):
@@ -180,8 +211,6 @@ def verify_container_image_package(
         raise ValueError("scanner container package digest is missing or malformed")
     scanner_digest = scanner_checksums[0]
     scanner_image_digest = f"sha256:{scanner_digest}"
-    if expected_image_digests is not None and scanner_image_digest not in expected_image_digests:
-        raise ValueError("scanner container package digest has no verified relationship to the built image")
     expected_purl = f"pkg:oci/cloudattack@sha256%3A{scanner_digest}?arch={architecture}&tag=qualification"
     if not isinstance(refs, list) or not any(
         item.get("referenceType") == "purl"
@@ -192,9 +221,10 @@ def verify_container_image_package(
         raise ValueError("scanner container package PURL does not match its digest, architecture, and qualification tag")
     if container.get("primaryPackagePurpose") != "CONTAINER" or container.get("versionInfo") != "qualification":
         raise ValueError("scanner CloudAttack package is not the expected qualification image")
-    # Syft's root-package digest is an image identity emitted by its daemon
-    # cataloguer; Docker's saved config digest is a distinct image identifier.
-    # Keep both independently validated rather than incorrectly equating them.
+    # Syft's SPDX root checksum is a scanner-specific identity. It is not
+    # necessarily an OCI index, manifest, or config digest; keep it distinct
+    # and require its PURL/tag/platform to match the exact verified image
+    # reference captured around SBOM generation.
     if not any(item.get("algorithm") == "SHA256" and item.get("checksumValue") == scanner_digest for item in raw_checksums if isinstance(item, dict)):
         raise ValueError("scanner container package checksum does not match its OCI PURL")
     if container.get("licenseDeclared") != "NOASSERTION" or container.get("licenseConcluded") != "NOASSERTION":
@@ -262,7 +292,7 @@ def verify_container_image_package(
         raise ValueError("container SBOM scanner provenance is malformed")
     if "Tool: syft-1.57.2" not in creators:
         raise ValueError("container SBOM scanner identity is missing or unexpected")
-    return {"container_spdx_id": container_id, "application_spdx_id": app_id, "image_reference": image_reference, "scanner_image_digest": scanner_image_digest, "executable_sha256": executable_sha256}
+    return {"container_spdx_id": container_id, "application_spdx_id": app_id, "image_reference": image_reference, "syft_root_package_checksum": scanner_image_digest, "executable_sha256": executable_sha256}
 
 
 def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: Path, version: str, revision: str, go_version: str, image_digest: str | None = None, image_reference: str | None = None, image_architecture: str | None = None, executable_path: Path | None = None, image_identity_path: Path | None = None) -> dict:
@@ -304,9 +334,8 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
         image_identity = json.loads(image_identity_path.read_text(encoding="utf-8"))
         if not isinstance(image_identity, dict) or image_identity.get("config_digest") != image_digest:
             raise ValueError("typed container identity does not match the archive config digest")
-        scanner_image_digests = image_identity.get("scanner_image_digests")
-        if not isinstance(scanner_image_digests, list) or not scanner_image_digests:
-            raise ValueError("typed container identity has no verified scanner digest relationships")
+        if image_identity.get("image_reference") != image_reference or image_identity.get("platform") != f"linux/{image_architecture}":
+            raise ValueError("typed container identity does not match the SBOM image reference and architecture")
         executable_sha256 = sha256(executable_path)
         image_executable_sha256 = inspect_saved_image(
             archive_path, image_reference, image_digest, version, revision, image_architecture
@@ -319,7 +348,7 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             image_reference=image_reference,
             architecture=image_architecture,
             executable_sha256=executable_sha256,
-            expected_image_digests=set(scanner_image_digests),
+            verified_image_identity=image_identity,
         )
         # The package named "cloudattack" is Syft's OCI image root (purpose
         # CONTAINER, version "qualification"), not an executable alias. Keep
@@ -360,10 +389,10 @@ def enrich(raw_path: Path, output_path: Path, license_path: Path, archive_path: 
             f"Reviewed runtime licence conclusions. Source revision: {revision}; "
             f"release version: {version}; archive SHA-256: {artifact_digest}; "
             f"container image config digest: {image_digest or 'not applicable'}; "
-            f"Syft image-root digest: {container_evidence['scanner_image_digest'] if container_evidence else 'not applicable'}; "
+            f"Syft root-package checksum: {container_evidence['syft_root_package_checksum'] if container_evidence else 'not applicable'}; "
             f"unaltered scanner SBOM SHA-256: {raw_digest}. "
             "yaml.v3 uses file-scoped MIT and Apache-2.0 terms as documented by upstream v3.0.1."
-            + (" The scanner's OCI container root package was validated as the SPDX-described image root and its scanner digest was required to match a typed Buildx/Docker image identity; the saved archive config digest, descriptor, layers, OCI identity labels, architecture, and executable checksum were independently checked; scanner version and aggregate licence fields were preserved." if container_evidence else "")
+            + (" The scanner's OCI container root package identity was retained as a Syft-specific checksum, not treated as an OCI digest; its PURL tag and architecture were checked against the captured image reference, while the saved archive config, descriptor graph, layers, runtime identity, licence labels, and executable checksum were independently verified." if container_evidence else "")
             + (" The CPE-derived cloudattack package alias was mapped to the verified application version and LicenseRef." if app_aliases and not container_evidence else "")
         ),
     })

@@ -80,10 +80,17 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
                 info.size = len(content)
                 image.addfile(info, io.BytesIO(content))
         self.image_digest = f"sha256:{config_hex}"
+        descriptor_digest = "sha256:" + "b" * 64
+        executable_digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         self.image_identity.write_text(json.dumps({
             "schema_version": 1,
+            "image_reference": self.image_reference,
+            "platform": f"linux/{self.architecture}",
             "config_digest": self.image_digest,
-            "scanner_image_digests": [self.image_digest, f"sha256:{RC4_SYFT_CONTAINER_DIGEST}"],
+            "output_descriptor": {"digest": descriptor_digest, "media_type": "application/vnd.oci.image.manifest.v1+json"},
+            "docker_image_id": self.image_digest,
+            "runtime_image_digests": [self.image_digest, descriptor_digest],
+            "archive": {"config_digest": self.image_digest, "os": "linux", "architecture": self.architecture, "executable_sha256": executable_digest},
         }), encoding="utf-8")
         self.document["packages"][0]["versionInfo"] = app_version
         self.document["packages"][0]["externalRefs"] = [{
@@ -203,8 +210,8 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         self.assertEqual(container["primaryPackagePurpose"], "CONTAINER")
         self.assertEqual(container["licenseDeclared"], "NOASSERTION")
         self.assertEqual(app["versionInfo"], "v1.1.0-rc.4")
-        self.assertEqual(evidence["container_identity"]["scanner_image_digest"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
-        self.assertIn("scanner's OCI container root package was validated", reviewed["annotations"][0]["comment"])
+        self.assertEqual(evidence["container_identity"]["syft_root_package_checksum"], f"sha256:{RC4_SYFT_CONTAINER_DIGEST}")
+        self.assertIn("scanner's OCI container root package identity was retained as a Syft-specific checksum", reviewed["annotations"][0]["comment"])
 
     def test_rejects_wrong_application_version_in_container_sbom(self) -> None:
         self.prepare_container_sbom(app_version="v9.9.9")
@@ -218,14 +225,20 @@ class RuntimeSbomEnrichmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PURL does not match"):
             self.enrich_container()
 
-    def test_rejects_scanner_image_digest_without_a_typed_build_relationship(self) -> None:
+    def test_accepts_syft_root_checksum_as_distinct_from_oci_image_digests(self) -> None:
         self.prepare_container_sbom()
-        self.image_identity.write_text(json.dumps({
-            "schema_version": 1,
-            "config_digest": self.image_digest,
-            "scanner_image_digests": [self.image_digest],
-        }), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "no verified relationship"):
+        evidence = self.enrich_container()
+        identity = evidence["container_identity"]
+        self.assertNotIn(identity["syft_root_package_checksum"], json.loads(self.image_identity.read_text())[
+            "runtime_image_digests"
+        ])
+
+    def test_rejects_sbom_bound_to_a_different_image_reference(self) -> None:
+        self.prepare_container_sbom()
+        identity = json.loads(self.image_identity.read_text())
+        identity["image_reference"] = "cloudattack:qualified-arm64"
+        self.image_identity.write_text(json.dumps(identity), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not match the SBOM image reference and architecture"):
             self.enrich_container()
 
     def test_rejects_missing_container_identity_relationship(self) -> None:

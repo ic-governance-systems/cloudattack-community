@@ -134,7 +134,7 @@ class ContainerArtifactVerificationTests(unittest.TestCase):
                 "os": "linux",
                 "architecture": architecture,
                 "archive": archive_evidence,
-                "scanner_image_digests": sorted({image_id, descriptor_digest}),
+                "runtime_image_digests": sorted({image_id, descriptor_digest}),
                 "runner_environment": {
                     "runner": {"os": "Linux", "architecture": "x86_64" if architecture == "amd64" else "aarch64", "github_image_os": "ubuntu24", "github_image_version": "20261201.1", "github_runner_arch": "X64" if architecture == "amd64" else "ARM64"},
                     "docker": {"client_version": "29.1.1", "client_api": "1.52", "server_version": "29.1.1", "server_api": "1.52", "storage_driver": "overlayfs", "image_store_driver_type": None},
