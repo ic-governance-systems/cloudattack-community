@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from release_assets import INTERNAL_BUILD_FILES, write_checksums
+from enrich_runtime_sbom import CLOUDATTACK_LICENSE, GO_LICENSE, YAML_LICENSE
 
 
 VERIFY = Path(__file__).with_name("verify-release.py")
@@ -37,19 +38,42 @@ class ReleaseVerificationTests(unittest.TestCase):
         for os_name, arch, suffix in PLATFORMS:
             archive_name = f"cloudattack_{VERSION}_{os_name}_{arch}.{suffix}"
             sbom_name = archive_name + ".sbom.spdx.json"
+            raw_sbom_name = archive_name + ".raw.spdx.json"
             (self.dist / archive_name).write_bytes((archive_name + " binary fixture").encode())
-            (self.dist / sbom_name).write_text('{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT"}\n', encoding="utf-8")
+            archive_digest = sha256(self.dist / archive_name)
+            raw_document = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": [
+                {"name": "cloudattack-community", "SPDXID": "SPDXRef-App", "versionInfo": f"v{VERSION}", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION"},
+                {"name": "gopkg.in/yaml.v3", "SPDXID": "SPDXRef-Yaml", "versionInfo": "v3.0.1", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION"},
+                {"name": "stdlib", "SPDXID": "SPDXRef-Go", "versionInfo": "go1.26.11", "licenseDeclared": "BSD-3-Clause", "licenseConcluded": "NOASSERTION"},
+            ]}
+            raw_bytes = (json.dumps(raw_document, sort_keys=True) + "\n").encode()
+            (self.dist / raw_sbom_name).write_bytes(raw_bytes)
+            enriched = {
+                **raw_document,
+                "packages": [
+                    {**raw_document["packages"][0], "licenseDeclared": CLOUDATTACK_LICENSE, "licenseConcluded": CLOUDATTACK_LICENSE},
+                    {**raw_document["packages"][1], "licenseDeclared": YAML_LICENSE, "licenseConcluded": YAML_LICENSE},
+                    {**raw_document["packages"][2], "licenseDeclared": GO_LICENSE, "licenseConcluded": GO_LICENSE},
+                ],
+                "hasExtractedLicensingInfos": [{"licenseId": CLOUDATTACK_LICENSE, "extractedText": "fixture\n"}],
+                "annotations": [{"comment": f"source revision {REVISION}; artifact {archive_digest}; raw SBOM {hashlib.sha256(raw_bytes).hexdigest()}"}],
+            }
+            (self.dist / sbom_name).write_text(json.dumps(enriched, sort_keys=True) + "\n", encoding="utf-8")
             artifacts.append({
                 "filename": archive_name,
                 "operating_system": os_name,
                 "architecture": arch,
-                "sha256": sha256(self.dist / archive_name),
+                "sha256": archive_digest,
                 "build_revision": REVISION,
                 "license_file": "LICENSE",
                 "third_party_notices_file": "THIRD_PARTY_NOTICES.md",
                 "third_party_notices_sha256": "notice-fixture-digest",
                 "sbom_filename": sbom_name,
                 "sbom_sha256": sha256(self.dist / sbom_name),
+                "raw_sbom_filename": raw_sbom_name,
+                "raw_sbom_sha256": sha256(self.dist / raw_sbom_name),
+                "sbom_subject_sha256": archive_digest,
+                "license_spdx_id": CLOUDATTACK_LICENSE,
             })
             self.platform_evidence.append({
                 "operating_system": os_name,
@@ -62,6 +86,7 @@ class ReleaseVerificationTests(unittest.TestCase):
             "schema_version": 1,
             "engine_version": VERSION,
             "source_revision": REVISION,
+            "license_spdx_id": CLOUDATTACK_LICENSE,
             "qualification": "passed",
             "platforms": self.platform_evidence,
             "integrations": [{
@@ -74,10 +99,17 @@ class ReleaseVerificationTests(unittest.TestCase):
             }],
         }
         self.write_json("qualification-results.json", self.qualification)
-        self.write_json("compatibility.json", {"engine_version": VERSION, "source_revision": REVISION})
+        runtime_components = [
+            {"name": "CloudAttack Community Edition", "version": VERSION, "license": CLOUDATTACK_LICENSE, "category": "runtime"},
+            {"name": "Go standard library and runtime", "version": "go1.26.11", "license": GO_LICENSE, "category": "runtime"},
+            {"name": "gopkg.in/yaml.v3", "version": "v3.0.1", "license": YAML_LICENSE, "category": "runtime"},
+        ]
+        self.write_json("compatibility.json", {"engine_version": VERSION, "source_revision": REVISION, "license_spdx_id": CLOUDATTACK_LICENSE, "runtime_components": runtime_components})
         self.write_json("release-manifest.json", {
             "version": VERSION,
             "source_revision": REVISION,
+            "license_spdx_id": CLOUDATTACK_LICENSE,
+            "runtime_components": runtime_components,
             "license_file": "LICENSE",
             "third_party_notices": "THIRD_PARTY_NOTICES.md",
             "third_party_notices_sha256": "notice-fixture-digest",
@@ -163,6 +195,32 @@ class ReleaseVerificationTests(unittest.TestCase):
         result = self.run_verifier()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("valid SPDX 2.3 document", result.stderr)
+
+    def test_rejects_runtime_sbom_noassertion(self) -> None:
+        manifest = json.loads((self.dist / "release-manifest.json").read_text(encoding="utf-8"))
+        sbom = self.dist / manifest["artifacts"][0]["sbom_filename"]
+        document = json.loads(sbom.read_text(encoding="utf-8"))
+        document["packages"][0]["licenseDeclared"] = "NOASSERTION"
+        sbom.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
+        manifest["artifacts"][0]["sbom_sha256"] = sha256(sbom)
+        (self.dist / "release-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+        self.write_checksums()
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("runtime licence metadata", result.stderr)
+
+    def test_rejects_unknown_application_alias_licence(self) -> None:
+        manifest = json.loads((self.dist / "release-manifest.json").read_text(encoding="utf-8"))
+        sbom = self.dist / manifest["artifacts"][0]["sbom_filename"]
+        document = json.loads(sbom.read_text(encoding="utf-8"))
+        document["packages"].append({"name": "cloudattack", "versionInfo": "UNKNOWN", "licenseDeclared": "NOASSERTION", "licenseConcluded": "NOASSERTION"})
+        sbom.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
+        manifest["artifacts"][0]["sbom_sha256"] = sha256(sbom)
+        self.write_json("release-manifest.json", manifest)
+        self.write_checksums()
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SBOM alias has unknown", result.stderr)
 
 
 if __name__ == "__main__":

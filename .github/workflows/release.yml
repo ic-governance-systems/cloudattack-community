@@ -115,6 +115,10 @@ jobs:
             printf '%s\n' "$status" >&2
             exit 1
           fi
+          if [[ -e dist ]]; then
+            echo "Release output directory already exists; refusing to let GoReleaser --clean remove it" >&2
+            exit 1
+          fi
           echo "Release workspace is clean at $actual_revision"
 
       - name: Build versioned release archives and SBOMs
@@ -122,6 +126,18 @@ jobs:
         with:
           version: v2.20.3
           args: release --clean --skip=publish
+
+      - name: Verify embedded build identity in every packaged executable
+        env:
+          RELEASE_VERSION: ${{ steps.validate-tag.outputs.version }}
+          RELEASE_REVISION: ${{ steps.validate-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+          go_version="$(go env GOVERSION)"
+          go_version="${go_version#go}"
+          python scripts/verify-build-identity.py \
+            --dist dist --version "$RELEASE_VERSION" \
+            --revision "$RELEASE_REVISION" --go-version "$go_version"
 
       - name: Package docs and produce checksums, manifests, and changelog
         env:
@@ -139,7 +155,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.validate-tag.outputs.version }}
           RELEASE_REVISION: ${{ steps.validate-tag.outputs.revision }}
-        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --verify-build-identity
 
       - name: Upload the single qualified release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -232,6 +248,11 @@ jobs:
           ref: ${{ needs.build.outputs.tag }}
           persist-credentials: false
 
+      - name: Set up Go for independent packaged build identity verification
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
       - name: Verify checked out source revision
         env:
           EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
@@ -266,7 +287,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RELEASE_REVISION: ${{ needs.build.outputs.revision }}
-        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
+        run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified --verify-build-identity
 
       - name: Upload the fully qualified release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -731,7 +752,7 @@ jobs:
             release_flags+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" \
-            dist/*.tar.gz dist/*.zip dist/*.sbom.spdx.json \
+            dist/*.tar.gz dist/*.zip dist/*.sbom.spdx.json dist/*.raw.spdx.json \
             dist/checksums.txt dist/release-manifest.json \
             dist/compatibility.json dist/qualification-results.json \
             dist/CHANGELOG.md dist/README.md dist/LICENSE dist/installation.md \
