@@ -70,6 +70,65 @@ For a matching partial Release, run `gh release upload "$TAG" "qualified-release
 
 ## GHCR and Docker Hub recovery
 
+### CA16-RQ3C-FIX3: published v1.1.0 container recovery
+
+The stable native release is already published. Keep its tag, source revision,
+native binaries, and attestations unchanged. The image identity correction is
+merged at `41111f9271402f1a43de2b2ff454bc3b7efb2069`; the owner reports that
+both `verify` and `retained-container-image-regression` passed for PR #10.
+The original v1.1.0 container publication run is `47397510120`; its AMD64 and
+ARM64 qualification jobs succeeded, but publication failed before either
+registry login. Use only the qualified-container artifacts retained by that
+run. Do not substitute the RC5 run or rebuild either image.
+
+The v1.1.0 ARM64 identity failure was a type mismatch: the loaded Docker ID
+`sha256:dfb0a08c7f0250dbf14f9b6da1ad627b996728fe52c7ac9ba705fb17f064d73c`
+equals the independently verified archive's typed platform-manifest digest.
+The corrected verifier independently validates the archive and the loaded
+descriptor relationship before accepting that identity. PR #10's retained
+image regression is the hosted test evidence; it does not by itself qualify a
+registry publication or establish that the failed publication workflow can
+use the corrected code.
+
+First inspect the exact failed run and download its two qualified artifacts.
+Confirm the run belongs to the stable tag and approved source revision, both
+qualification jobs succeeded, both artifacts are present and unexpired, and
+their downloaded archive checksums match the recorded artifact metadata. Run
+the independent verifier against those files:
+
+```sh
+REPO=ic-governance-systems/cloudattack-community
+TAG=v1.1.0
+REVISION=5862f5a61ca865170a2fca8566a32d114ba90e97
+CONTAINER_RUN_ID=47397510120
+gh run view "$CONTAINER_RUN_ID" --repo "$REPO" \
+  --json workflowName,headSha,event,status,conclusion,headBranch,jobs
+gh run download "$CONTAINER_RUN_ID" --repo "$REPO" \
+  --pattern 'qualified-container-*' --dir qualified-containers
+python scripts/verify-container-artifacts.py \
+  --directory qualified-containers --tag "$TAG" --revision "$REVISION"
+```
+
+Then collect current read-only observations for both registries and run
+`publication_recovery.py container` as described below. A registry authentication
+failure or unavailable API response is unknown state, never proof of absence.
+Stop if any artifact, qualification record, attestation, registry manifest,
+index, layer, executable, or digest is missing, expired, or inconsistent.
+
+**Publication is not authorized by this runbook.** The existing
+`container.yml` publication job is bound to code at the stable release tag,
+where the old verifier remains, and the `community-release` environment only
+accepts version tags. Do not bypass that protected environment with local
+`docker push` commands. Recovery requires a separately reviewed workflow or
+other owner-approved execution path that runs the corrected verifier, consumes
+these exact retained artifacts without rebuilding, records its own workflow
+identity, and obtains the existing protected environment approval before any
+registry write. That path must recheck both registries immediately before
+writing, fail on conflicts, never overwrite tags, and verify the resulting
+platform manifests and indexes. Until that path has passed hosted recovery
+qualification and the owner has approved publication, the v1.1.0 containers
+remain unpublished.
+
 Recover only from the exact successful container qualification run that retains both `qualified-container-amd64` and `qualified-container-arm64`. If either artifact or its source release evidence has expired or is unavailable, stop. The current workflow retains qualification artifacts for 30 days.
 
 ```sh
@@ -116,7 +175,7 @@ python scripts/publication_recovery.py container \
 
 Matching existing platform images and indexes may be reused only after this verification. Missing platform references are eligible for a later owner-approved push only from the retained image archive associated with the successful qualification run. Do not rebuild an image. A conflicting reference or index, wrong OS/architecture, config, layer descriptor, RootFS DiffID, executable, source revision, version or licence is a hard stop. Do not overwrite or move a versioned registry tag. Before pushing a missing tag, confirm registry-side immutable-tag enforcement or another control that prevents a concurrent writer from assigning it between the 404 check and push. If this cannot be established, stop: the registries do not provide a portable atomic create-if-absent operation through this workflow. Create an index only after both platform manifests in that same registry have been verified; its descriptors must point to those exact registry-specific manifest digests. Never blindly skip an existing tag.
 
-Only after the offline plan is conflict-free, registry immutability is established, and the owner separately approves publication, a missing per-platform tag can be pushed from the retained qualified Docker archive (`docker load`, then `docker tag` to exactly `$REPO:$TAG-$ARCH`, then `docker push`). Reinspect and reverify the pushed platform digest before creating a missing multi-platform index with `docker buildx imagetools create`. Do not create an index if one already exists; a mismatching or incomplete existing index is a conflict. After index creation, retrieve its raw bytes and rerun the evidence checker. If any race or tag reassignment is detected, stop; never force or overwrite.
+The offline plan is not an authorization token and does not itself provide an approval gate. Even after the plan is conflict-free and registry immutability is established, perform writes only through a reviewed recovery path protected by the configured `community-release` environment. That path must push only the retained qualified image for an exactly confirmed missing platform tag, re-read and verify the pushed platform digest, and create a missing multi-platform index only after both platform manifests in that registry have been verified. It must stop for any existing mismatching/incomplete index, race, tag reassignment, or unknown state; never force or overwrite. Until such a protected path is implemented and qualified, do not perform registry writes manually.
 
 ## Major Action alias
 
