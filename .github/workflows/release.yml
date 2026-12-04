@@ -698,10 +698,6 @@ jobs:
           gh run view "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --json workflowName,headSha,event,status,conclusion,headBranch > candidate-run.json
           python scripts/verify-release-run.py --record candidate-run.json --tag "$RELEASE_TAG" --revision "$revision"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "A GitHub release for $RELEASE_TAG already exists; refusing to attest or overwrite it" >&2
-            exit 1
-          fi
           {
             printf 'version=%s\n' "${RELEASE_TAG#v}"
             printf 'revision=%s\n' "$revision"
@@ -723,33 +719,29 @@ jobs:
           RELEASE_REVISION: ${{ steps.candidate.outputs.revision }}
         run: python scripts/verify-release.py --dist dist --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --require-qualified
 
-      - name: Refuse to create duplicate public attestations
+      - name: Verify release-aware attestation state
+        id: attestation-guard
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_REVISION: ${{ steps.candidate.outputs.revision }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           set -euo pipefail
-          while IFS= read -r -d '' file; do
-            digest="$(sha256sum "$file" | cut -d ' ' -f 1)"
-            status="$(curl --silent --show-error --output "$RUNNER_TEMP/attestation-check.json" \
-              --write-out '%{http_code}' \
-              --header 'Accept: application/vnd.github+json' \
-              --header "Authorization: Bearer $GH_TOKEN" \
-              --header 'X-GitHub-Api-Version: 2026-03-10' \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/attestations/sha256:$digest")"
-            if [[ "$status" == "200" ]]; then
-              echo "A public attestation already exists for a candidate asset; refusing to create another" >&2
-              exit 1
-            fi
-            if [[ "$status" != "404" ]]; then
-              echo "Could not establish whether a public attestation already exists (HTTP $status)" >&2
-              exit 1
-            fi
-          done < <(find dist -type f -print0)
+          python scripts/release_attestation_guard.py \
+            --directory dist \
+            --tag "$RELEASE_TAG" \
+            --revision "$RELEASE_REVISION" \
+            --repository "$GH_REPOSITORY" \
+            --repository-id "$GH_REPOSITORY_ID" \
+            --output "$RUNNER_TEMP/attestation-plan.json"
 
       - name: Attest verified release assets
+        if: ${{ steps.attestation-guard.outputs.has-subjects == 'true' }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/**
+          subject-path: ${{ steps.attestation-guard.outputs.subject-paths }}
 
       - name: Create the GitHub release from qualified files
         env:

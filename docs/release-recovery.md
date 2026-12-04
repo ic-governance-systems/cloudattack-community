@@ -2,6 +2,14 @@
 
 This runbook covers a publication run that failed after the exact qualified files or images were created. It is a recovery procedure, not permission to publish. Every public state change requires explicit owner approval. Never rebuild, move a semantic release tag, overwrite an asset, or publish from evidence belonging to another run.
 
+## Attestation guard used by new release runs
+
+The current release workflow checks provenance per public asset digest before creating attestations. An attestation for the same bytes from an earlier stable release is not treated as provenance for the new release: its signature, GitHub Actions issuer, repository identity, signer workflow, source tag/revision, successful prior publication run, and matching prior release asset are verified, then the workflow plans a new attestation for the current tag. A cryptographically verified attestation already made by the current tag's publish run is reused only when the signed run identity matches and its attestation step succeeded; this supports resuming after an attestation succeeded but later release creation failed.
+
+The guard reads the paginated repository attestations API and verifies returned bundles with `gh attestation verify`. It treats a valid HTTP 200 empty collection as no existing attestation. A 404 is treated as absence only after repository access and the attestation endpoint have been validated; authentication, rate-limit, malformed-response, signature, provenance, or conflicting-release errors stop publication. Existing releases are routed to the offline recovery planner and are never overwritten by the normal publication job. Only files on the workflow's explicit public release asset list, plus `checksums.txt`, are attestation subjects; internal build files such as `config.yaml` are excluded.
+
+This describes the workflow's checks; it is not evidence that a particular release run or live publication has passed them. The offline recovery checker remains a separate evidence planner and never performs network access or publication.
+
 The offline decision checker is `scripts/publication_recovery.py`. It performs no network access or publication. Its JSON output is an eligibility plan only; it does not execute the listed reconciliation. Conflicting, missing, or unverifiable evidence must stop the procedure.
 
 ## Native GitHub Release recovery
