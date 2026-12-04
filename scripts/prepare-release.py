@@ -20,6 +20,8 @@ PLATFORMS = [
     ("darwin", "arm64", "tar.gz"),
 ]
 DOCS = ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/installation.md", "docs/offline-install.md", "docs/verification.md"]
+RELEASE_NOTES_DIRECTORY = Path("docs/releases")
+MAX_RELEASE_NOTES_BYTES = 64 * 1024
 
 
 def sha256(path: Path) -> str:
@@ -46,12 +48,64 @@ def changelog(tag: str) -> str:
     return heading + ("\n" + body if body else "\n- Initial qualified release artifacts.") + "\n"
 
 
+def reviewed_release_notes(tag: str, notes_path: Path | None = None, repository_root: Path | None = None) -> str:
+    """Load deterministic, version-specific notes for a stable release."""
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise ValueError("reviewed release notes are only accepted for stable semantic-version tags")
+    root = (repository_root or Path.cwd()).resolve(strict=True)
+    expected_relative = RELEASE_NOTES_DIRECTORY / f"{tag}.md"
+    supplied = expected_relative if notes_path is None else notes_path
+    if supplied.is_absolute() or supplied != expected_relative:
+        raise ValueError(f"release notes path must be exactly {expected_relative.as_posix()}")
+    candidate = root / supplied
+    for parent in (root / "docs", root / RELEASE_NOTES_DIRECTORY):
+        if parent.is_symlink():
+            raise ValueError("release notes directories must not be symlinks")
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ValueError(f"reviewed release notes file is missing or is a symlink: {expected_relative.as_posix()}")
+    resolved = candidate.resolve(strict=True)
+    if resolved.parent != (root / RELEASE_NOTES_DIRECTORY).resolve(strict=True):
+        raise ValueError("release notes file resolves outside the versioned notes directory")
+    raw = candidate.read_bytes()
+    if not raw or len(raw) > MAX_RELEASE_NOTES_BYTES:
+        raise ValueError("release notes must be non-empty and no larger than 64 KiB")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("release notes must not contain a UTF-8 BOM")
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("release notes must be valid UTF-8") from None
+    content = content.replace("\r\n", "\n")
+    if "\r" in content or "\x00" in content:
+        raise ValueError("release notes contain unsupported control characters")
+    lines = content.strip().splitlines()
+    expected_heading = f"# CloudAttack Community {tag}"
+    if not lines or lines[0] != expected_heading or len(lines) < 3:
+        raise ValueError(f"release notes must start with '{expected_heading}' and contain release details")
+    if any("initial qualified release artifacts" in line.casefold() for line in lines[1:]):
+        raise ValueError("release notes contain the generic initial-release placeholder")
+    return content.rstrip() + "\n"
+
+
+def release_changelog(tag: str, notes_path: Path | None = None, repository_root: Path | None = None) -> str:
+    if re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        return reviewed_release_notes(tag, notes_path, repository_root)
+    if notes_path is not None:
+        raise ValueError("RC release notes retain the generated changelog behavior; --release-notes is stable-only")
+    return changelog(tag)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--tag", required=True)
+    parser.add_argument(
+        "--release-notes",
+        type=Path,
+        help="version-specific reviewed notes path (stable releases require docs/releases/<tag>.md)",
+    )
     args = parser.parse_args()
     dist = args.dist
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", args.version) or args.tag != f"v{args.version}":
@@ -59,9 +113,14 @@ def main() -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         raise SystemExit("release revision must be a full lowercase Git commit hash")
 
+    try:
+        notes = release_changelog(args.tag, args.release_notes)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"release notes validation failed: {error}") from None
+
     for document in DOCS:
         shutil.copy2(Path(document), dist / Path(document).name)
-    (dist / "CHANGELOG.md").write_text(changelog(args.tag), encoding="utf-8", newline="\n")
+    (dist / "CHANGELOG.md").write_text(notes, encoding="utf-8", newline="\n")
     toolchain = subprocess.check_output(["go", "env", "GOVERSION"], text=True).strip()
     go_version = toolchain.removeprefix("go")
     runtime_components = [

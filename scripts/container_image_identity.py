@@ -298,6 +298,8 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str | None, 
                 raise ValueError("OCI image manifest layer inventory does not match its configuration")
             observed_diff_ids = []
             layer_digests = []
+            layer_sizes = []
+            layer_media_types = []
             executables = []
             expanded_total = 0
             for descriptor in layers:
@@ -310,6 +312,8 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str | None, 
                     raise ValueError("OCI image layer media type is unsupported")
                 layer_digest, compressed = _oci_blob(image, members, descriptor, MAX_LAYER)
                 layer_digests.append(layer_digest)
+                layer_sizes.append(descriptor["size"])
+                layer_media_types.append(descriptor["mediaType"])
                 expanded, executable = unpack_layer(compressed)
                 if executable == b"!duplicate!":
                     raise ValueError("OCI layer contains duplicate root /cloudattack entries")
@@ -357,7 +361,10 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str | None, 
                 "platform_manifest_digest": index_digest,
                 "platform_manifest_media_type": index_descriptor.get("mediaType"),
                 "config_digest": config_digest,
+                "config_size": len(config_bytes),
                 "layer_digests": layer_digests,
+                "layer_sizes": layer_sizes,
+                "layer_media_types": layer_media_types,
                 "layer_diff_ids": observed_diff_ids,
                 "executable_sha256": hashlib.sha256(executables[0]).hexdigest(),
                 "os": config["os"],

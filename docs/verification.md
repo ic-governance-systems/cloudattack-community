@@ -39,7 +39,7 @@ Replace `VERSION` with the selected release version. Compare with the matching `
 
 ## GitHub build attestation
 
-For a public repository release with attestations enabled, use GitHub CLI to verify an asset against the expected repository and source workflow. The GitHub release workflow creates the public attestation before it creates the release; an attestation can remain visible if release creation later fails, even though the workflow refuses a retry for that tag:
+For a public repository release with attestations enabled, use GitHub CLI to verify an asset against the expected repository and source workflow. The GitHub release workflow creates the public attestation before it creates the release; an attestation can remain visible if release creation later fails. Follow the [publication recovery runbook](release-recovery.md) to reconcile verified candidate files without recreating attestations or replacing assets:
 
 ```sh
 gh attestation verify cloudattack_VERSION_linux_amd64.tar.gz \
