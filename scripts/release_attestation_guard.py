@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Plan release-asset attestations from verified GitHub provenance.
 
-The guard reads GitHub's current repository-attestation API, downloads the
-returned bundle URLs without forwarding credentials, and delegates signature,
-timestamp, subject, issuer, repository, and signer-workflow verification to
-``gh attestation verify``. It never creates attestations or publishes assets.
+The guard reconciles GitHub's paginated attestation inventory with the full
+JSON result from ``gh attestation verify``. GitHub CLI performs bundle
+retrieval and cryptographic verification, including supported storage hosts.
+This script never creates attestations or publishes assets.
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +33,7 @@ PREDICATE = "https://slsa.dev/provenance/v1"
 SEMVER = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
-MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+MAX_ATTESTATIONS = 1000
 
 
 class GuardError(ValueError):
@@ -159,53 +158,10 @@ class GitHubAPI:
                 if not isinstance(entry, dict):
                     raise GuardError("attestation API returned a malformed collection entry")
                 results.append(entry)
+                if len(results) >= MAX_ATTESTATIONS:
+                    raise GuardError("attestation inventory reached the verification limit and may be truncated")
             url = _next_link(response.headers.get("Link"), path)
         return results
-
-    def download_bundle(self, url: str) -> bytes:
-        parsed = urllib.parse.urlsplit(url)
-        allowed_hosts = {"api.github.com", "github.com", "release-assets.githubusercontent.com"}
-        if (parsed.scheme != "https" or parsed.hostname not in allowed_hosts
-                or parsed.username or parsed.password):
-            raise GuardError("attestation bundle URL is not a safe HTTPS URL")
-        # The bundle URL is a signed download URL. Deliberately do not attach the GitHub token.
-        try:
-            request = urllib.request.Request(url, headers={"Accept": "application/octet-stream"})
-            with urllib.request.urlopen(request, timeout=30) as response:
-                final = urllib.parse.urlsplit(response.geturl())
-                if final.scheme != "https" or final.hostname not in allowed_hosts:
-                    raise GuardError("attestation bundle redirected outside the approved GitHub hosts")
-                raw = response.read(MAX_BUNDLE_BYTES + 1)
-        except GuardError:
-            raise
-        except (OSError, TimeoutError, urllib.error.URLError) as error:
-            raise GuardError(f"attestation bundle download failed ({type(error).__name__})") from None
-        if not raw or len(raw) > MAX_BUNDLE_BYTES:
-            raise GuardError("attestation bundle is empty or exceeds the 16 MiB limit")
-        return raw
-
-    @staticmethod
-    def download_release_asset(url: str) -> bytes:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or parsed.netloc != "github.com" or parsed.username or parsed.password:
-            raise GuardError("prior release asset URL is not a safe GitHub HTTPS URL")
-        try:
-            request = urllib.request.Request(url, headers={"Accept": "application/octet-stream"})
-            with urllib.request.urlopen(request, timeout=30) as response:
-                final = urllib.parse.urlsplit(response.geturl())
-                if final.scheme != "https" or final.hostname not in {
-                    "github.com", "api.github.com", "release-assets.githubusercontent.com",
-                }:
-                    raise GuardError("prior release asset redirected outside the approved GitHub hosts")
-                raw = response.read(MAX_BUNDLE_BYTES + 1)
-        except GuardError:
-            raise
-        except (OSError, TimeoutError, urllib.error.URLError) as error:
-            raise GuardError(f"prior release asset download failed ({type(error).__name__})") from None
-        if not raw or len(raw) > MAX_BUNDLE_BYTES:
-            raise GuardError("prior release asset is empty or exceeds the 16 MiB access-probe limit")
-        return raw
-
 
 def _release_assets(release: dict[str, Any], label: str) -> dict[str, str]:
     assets = release.get("assets")
@@ -237,35 +193,26 @@ def _git_tag_revision(tag: str) -> str:
     return revision
 
 
-def _verified_result(path: Path, bundle: bytes, repository: str) -> list[dict[str, Any]]:
-    with tempfile.NamedTemporaryFile(prefix="cloudattack-attestation-", suffix=".jsonl", delete=False) as output:
-        bundle_path = Path(output.name)
-        output.write(bundle)
+def _verified_result(path: Path, repository: str) -> list[dict[str, Any]]:
+    command = [
+        "gh", "attestation", "verify", str(path),
+        "--repo", repository,
+        "--limit", str(MAX_ATTESTATIONS),
+        "--format", "json",
+    ]
     try:
-        command = [
-            "gh", "attestation", "verify", str(path),
-            "--repo", repository,
-            "--bundle", str(bundle_path),
-            "--signer-workflow", f"{repository}/{WORKFLOW}",
-            "--cert-oidc-issuer", ISSUER,
-            "--predicate-type", PREDICATE,
-            "--format", "json",
-        ]
-        try:
-            result = subprocess.run(command, check=False, capture_output=True, text=True)
-        except OSError as error:
-            raise GuardError(f"GitHub attestation verification tool is unavailable ({type(error).__name__})") from None
-        if result.returncode != 0:
-            raise GuardError("GitHub CLI cryptographic attestation verification failed")
-        try:
-            decoded = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            raise GuardError("GitHub CLI returned malformed verified-attestation JSON") from None
-        if not isinstance(decoded, list) or not decoded:
-            raise GuardError("GitHub CLI returned no verified attestation records")
-        return decoded
-    finally:
-        bundle_path.unlink(missing_ok=True)
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+    except OSError as error:
+        raise GuardError(f"GitHub attestation verification tool is unavailable ({type(error).__name__})") from None
+    if result.returncode != 0:
+        raise GuardError("GitHub CLI cryptographic attestation verification failed")
+    try:
+        decoded = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise GuardError("GitHub CLI returned malformed verified-attestation JSON") from None
+    if not isinstance(decoded, list) or len(decoded) >= MAX_ATTESTATIONS or any(not isinstance(item, dict) for item in decoded):
+        raise GuardError("GitHub CLI verified-attestation inventory is malformed or may be truncated")
+    return decoded
 
 
 def _parse_run_url(value: Any, repository: str) -> tuple[str, str]:
@@ -392,6 +339,34 @@ def _validate_record(
     return "current" if current else "prior"
 
 
+def _latest_published_prior_release(api: GitHubAPI, current_tag: str, tags: list[str], tag_revision: Callable[[str], str]) -> tuple[str, dict[str, str]]:
+    current_version = parse_semver(current_tag)
+    eligible = []
+    for candidate in tags:
+        try:
+            version = parse_semver(candidate)
+        except GuardError:
+            continue
+        if version < current_version:
+            eligible.append((version, candidate))
+    for _, candidate in sorted(eligible, reverse=True):
+        response = api.release(candidate)
+        if response.status == 404:
+            # Repository identity was checked before discovery. A tag may be
+            # signed and qualified without ever having a published Release.
+            continue
+        if response.status != 200 or response.data is None:
+            raise GuardError(f"prior stable release discovery failed for {candidate} (HTTP {response.status})")
+        release = response.data
+        if release.get("tag_name") != candidate:
+            raise GuardError("GitHub returned a different release tag during prior-release discovery")
+        if release.get("draft") is not False or release.get("prerelease") is not False or not release.get("published_at"):
+            continue
+        tag_revision(candidate)
+        return candidate, _release_assets(release, candidate)
+    raise GuardError("no earlier published stable release is available to validate attestation API access")
+
+
 def _candidate_assets(directory: Path) -> list[Path]:
     root = directory.resolve(strict=True)
     if directory.is_symlink() or not directory.is_dir():
@@ -441,78 +416,39 @@ def plan_attestations(
     file_digests = {path: sha256(path) for path in files}
     unique_digests = sorted(set(file_digests.values()))
 
-    # Validate repository access and the attestation API schema before treating
-    # any per-subject 404 as absence. A 200 empty collection is valid evidence
-    # of an accessible endpoint; a 404 needs an attested-release control.
-    stable_tags: list[str] = []
+    # Search stable tags from newest to oldest, skipping signed/qualified tags
+    # that never became public GitHub Releases (for example an unpublished RC
+    # or patch candidate). API failures other than a confirmed 404 fail closed.
     try:
         tags = subprocess.run(["git", "tag", "--list", "v*"], check=True, capture_output=True, text=True).stdout.splitlines()
     except (OSError, subprocess.CalledProcessError):
         raise GuardError("could not inspect local stable release tags") from None
-    current_version = parse_semver(tag)
-    for candidate in tags:
-        try:
-            if parse_semver(candidate) < current_version:
-                stable_tags.append(candidate)
-        except GuardError:
-            continue
-    if not stable_tags:
-        raise GuardError("no earlier stable release is available to validate attestation API access")
-    prior_tag = max(stable_tags, key=parse_semver)
-    prior_release_result = api.release(prior_tag)
-    if prior_release_result.status != 200 or prior_release_result.data is None:
-        raise GuardError(f"prior stable release could not validate attestation API access (HTTP {prior_release_result.status})")
-    prior_release = prior_release_result.data
-    if (prior_release.get("tag_name") != prior_tag or prior_release.get("draft") is not False
-            or prior_release.get("prerelease") is not False or not prior_release.get("published_at")):
-        raise GuardError("attestation API access probe is not a published stable release")
-    prior_assets = _release_assets(prior_release, prior_tag)
-    if not tag_revision(prior_tag):
-        raise GuardError("prior stable release tag cannot be resolved to a source revision")
-    license_asset = next((asset for asset in prior_release.get("assets", []) if isinstance(asset, dict) and asset.get("name") == "LICENSE"), None)
-    if not isinstance(license_asset, dict):
-        raise GuardError("prior stable release does not contain its licence asset for API access validation")
-    license_digest = prior_assets.get("LICENSE")
-    if not license_digest:
-        raise GuardError("prior stable release licence digest is unavailable")
-    license_url = license_asset.get("browser_download_url")
-    if not isinstance(license_url, str):
-        raise GuardError("prior stable release licence download URL is missing")
-    parsed_license_url = urllib.parse.urlsplit(license_url)
-    if parsed_license_url.scheme != "https" or parsed_license_url.netloc != "github.com":
-        raise GuardError("prior stable release licence URL is not a GitHub HTTPS URL")
-    control_bytes = api.download_release_asset(license_url)
-    if len(control_bytes) > MAX_BUNDLE_BYTES or hashlib.sha256(control_bytes).hexdigest() != license_digest:
-        raise GuardError("downloaded prior release licence does not match its API digest")
-    with tempfile.TemporaryDirectory(prefix="cloudattack-attestation-control-") as temp:
-        control_path = Path(temp) / "LICENSE"
-        control_path.write_bytes(control_bytes)
-        control_entries = api.attestations(license_digest, access_probe=True)
-        if not control_entries and not api.attestation_api_confirmed:
-            raise GuardError("attestation API access could not be established from an HTTP 200 response")
-        valid_control = False
-        control_verified_runs: set[tuple[str, str, bool]] = set()
-        for entry in control_entries:
-            if str(entry.get("repository_id")) != str(repository_id):
-                raise GuardError("attestation API access probe returned an unexpected repository ID")
-            bundle_url = entry.get("bundle_url")
-            if not isinstance(bundle_url, str):
-                raise GuardError("attestation API response omitted the current bundle_url field")
-            bundle = api.download_bundle(bundle_url)
-            results = verifier(control_path, bundle, api.repository)
-            for verified in results:
-                kind = _validate_record(
-                    verified, digest=license_digest, repository=api.repository,
-                    repository_id=repository_id, current_tag=tag,
-                    current_revision=revision, api=api, release_cache={prior_tag: prior_assets},
-                    verified_runs=control_verified_runs, tag_revision=tag_revision,
-                )
-                if kind == "prior":
-                    valid_control = True
-        if control_entries and not valid_control:
-            raise GuardError("attestation API access probe lacked a verified prior-release provenance record")
+    prior_tag, prior_assets = _latest_published_prior_release(api, tag, tags, tag_revision)
+    control_path = next((path for path in files if path.name == "LICENSE"), None)
+    if control_path is None:
+        raise GuardError("candidate release omits the shared LICENSE access-control subject")
+    license_digest = file_digests[control_path]
+    if prior_assets.get("LICENSE") != license_digest:
+        raise GuardError("candidate LICENSE does not match the latest published release access-control asset")
+    control_entries = api.attestations(license_digest, access_probe=True)
+    if not control_entries and not api.attestation_api_confirmed:
+        raise GuardError("attestation API access could not be established from an HTTP 200 response")
+    control_results = verifier(control_path, api.repository) if control_entries else []
+    if len(control_results) != len(control_entries):
+        raise GuardError("GitHub CLI verified-attestation inventory does not match the complete API inventory")
+    control_verified_runs: set[tuple[str, str, bool]] = set()
+    valid_control = False
+    for verified in control_results:
+        if _validate_record(
+            verified, digest=license_digest, repository=api.repository,
+            repository_id=repository_id, current_tag=tag,
+            current_revision=revision, api=api, release_cache={prior_tag: prior_assets},
+            verified_runs=control_verified_runs, tag_revision=tag_revision,
+        ) == "prior":
+            valid_control = True
+    if control_entries and not valid_control:
+        raise GuardError("attestation API access probe lacked a verified prior-release provenance record")
 
-    api_access_validated = True
     release_cache: dict[str, dict[str, str]] = {prior_tag: prior_assets}
     verified_runs: set[tuple[str, str, bool]] = set()
     by_digest: dict[str, list[Path]] = {}
@@ -522,26 +458,23 @@ def plan_attestations(
     decisions: list[dict[str, Any]] = []
     attest_paths: list[str] = []
     for digest in unique_digests:
-        entries = api.attestations(digest)
-        if not api_access_validated:
-            raise GuardError("attestation API access has not been validated")
+        entries = control_entries if digest == license_digest else api.attestations(digest)
         kinds: set[str] = set()
         if entries:
             for entry in entries:
                 if str(entry.get("repository_id")) != str(repository_id):
                     raise GuardError("attestation collection returned an unexpected repository ID")
-                bundle_url = entry.get("bundle_url")
-                if not isinstance(bundle_url, str):
-                    raise GuardError("attestation API response omitted the current bundle_url field")
-                bundle = api.download_bundle(bundle_url)
-                for verified in verifier(by_digest[digest][0], bundle, api.repository):
-                    kinds.add(_validate_record(
-                        verified, digest=digest, repository=api.repository,
-                        repository_id=repository_id, current_tag=tag,
-                        current_revision=revision, api=api,
-                        release_cache=release_cache, verified_runs=verified_runs,
-                        tag_revision=tag_revision,
-                    ))
+            verified_records = control_results if digest == license_digest else verifier(by_digest[digest][0], api.repository)
+            if len(verified_records) != len(entries):
+                raise GuardError("GitHub CLI verified-attestation inventory does not match the complete API inventory")
+            for verified in verified_records:
+                kinds.add(_validate_record(
+                    verified, digest=digest, repository=api.repository,
+                    repository_id=repository_id, current_tag=tag,
+                    current_revision=revision, api=api,
+                    release_cache=release_cache, verified_runs=verified_runs,
+                    tag_revision=tag_revision,
+                ))
         state = "none" if not kinds else "mixed" if len(kinds) > 1 else next(iter(kinds))
         needs_current = "current" not in kinds
         if needs_current:

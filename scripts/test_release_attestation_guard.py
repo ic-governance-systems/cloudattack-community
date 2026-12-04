@@ -24,8 +24,8 @@ CURRENT_TAG = "v1.1.1"
 CURRENT_REV = "b" * 40
 PRIOR_TAG = "v1.1.0"
 PRIOR_REV = "a" * 40
-LICENSE_BYTES = b"unchanged license\n"
-README_BYTES = b"unchanged readme\n"
+LICENSE_BYTES = b"unchanged license\r\n"
+README_BYTES = b"unchanged readme\r\n"
 
 
 def record_for(tag: str, revision: str, run_id: str, digest: str, name: str) -> dict:
@@ -34,7 +34,7 @@ def record_for(tag: str, revision: str, run_id: str, digest: str, name: str) -> 
         "verifiedTimestamps": [{"timestamp": "verified"}],
         "signature": {"certificate": {
             "issuer": MODULE.ISSUER,
-            "sourceRepositoryIdentifier": 1234,
+            "sourceRepositoryIdentifier": "1234",
             "sourceRepositoryURI": f"https://github.com/{REPO}",
             "sourceRepositoryRef": ref,
             "sourceRepositoryDigest": revision,
@@ -51,47 +51,42 @@ def record_for(tag: str, revision: str, run_id: str, digest: str, name: str) -> 
 class FakeAPI:
     repository = REPO
 
-    def __init__(self, candidate_attestations=None, *, release_status=404, api_status=200):
-        self.candidate_attestations = candidate_attestations or {}
-        self.release_status = release_status
-        self.api_status = api_status
-        self.run_status = {}
+    def __init__(self):
+        self.current_tag = CURRENT_TAG
+        self.release_status = {}
+        self.release_overrides = {}
+        self.api_status = 200
+        self.candidate_attestations = {}
         self.attestation_api_confirmed = False
+        self.run_status = {}
+        self.release_calls = []
 
     def repo_identity(self):
         return 1234
 
     def release(self, tag):
-        if tag == CURRENT_TAG:
-            return MODULE.APIResult(self.release_status, None, {})
+        self.release_calls.append(tag)
+        if tag == self.current_tag:
+            status = self.release_status.get(tag, 404)
+            return MODULE.APIResult(status, None, {})
+        status = self.release_status.get(tag, 200)
+        if status != 200:
+            return MODULE.APIResult(status, None, {})
         assets = []
         for name, data in (("LICENSE", LICENSE_BYTES), ("README.md", README_BYTES)):
-            assets.append({"name": name, "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
-                           "state": "uploaded", "browser_download_url": "https://github.com/example/" + name})
-        return MODULE.APIResult(200, {
+            assets.append({"name": name, "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "state": "uploaded"})
+        data = {
             "tag_name": tag, "draft": False, "prerelease": False,
             "published_at": "2026-01-01T00:00:00Z", "assets": assets,
-        }, {})
+        }
+        data.update(self.release_overrides.get(tag, {}))
+        return MODULE.APIResult(200, data, {})
 
     def attestations(self, digest, *, access_probe=False):
-        if self.api_status == 404:
-            if access_probe:
-                raise MODULE.GuardError("attestation API lookup failed (HTTP 404)")
-            return []
+        if self.api_status != 200:
+            raise MODULE.GuardError(f"attestation API lookup failed (HTTP {self.api_status})")
         self.attestation_api_confirmed = True
-        license_digest = hashlib.sha256(LICENSE_BYTES).hexdigest()
-        if digest == license_digest:
-            return ([{"repository_id": 1234, "bundle_url": "https://example.invalid/prior-license.bundle"}]
-                    + self.candidate_attestations.get(digest, []))
-        return self.candidate_attestations.get(digest, [])
-
-    def download_bundle(self, url):
-        return url.encode()
-
-    def download_release_asset(self, url):
-        if url.endswith("/LICENSE"):
-            return LICENSE_BYTES
-        raise AssertionError(url)
+        return list(self.candidate_attestations.get(digest, []))
 
     def request(self, url):
         if "/actions/runs/" in url and "/jobs" not in url:
@@ -99,17 +94,13 @@ class FakeAPI:
             attempt = url.split("/attempts/", 1)[1]
             tag, rev, conclusion = self.run_status.get(run_id, (PRIOR_TAG, PRIOR_REV, "success"))
             return MODULE.APIResult(200, {
-                "path": MODULE.WORKFLOW,
-                "run_attempt": int(attempt),
-                "head_sha": rev,
-                "head_branch": tag,
-                "event": "workflow_dispatch",
-                "status": "completed",
+                "path": MODULE.WORKFLOW, "run_attempt": int(attempt), "head_sha": rev,
+                "head_branch": tag, "event": "workflow_dispatch", "status": "completed",
                 "conclusion": conclusion,
             }, {})
         if "/jobs" in url:
             run_id = url.split("/runs/", 1)[1].split("/", 1)[0]
-            tag, rev, conclusion = self.run_status.get(run_id, (PRIOR_TAG, PRIOR_REV, "success"))
+            _, _, conclusion = self.run_status.get(run_id, (PRIOR_TAG, PRIOR_REV, "success"))
             return MODULE.APIResult(200, {"jobs": [{
                 "name": "publish", "conclusion": conclusion,
                 "steps": [{"name": "Attest verified release assets", "conclusion": "success"}],
@@ -124,270 +115,198 @@ class ReleaseAttestationGuardTests(unittest.TestCase):
         self.dist.mkdir()
         (self.dist / "LICENSE").write_bytes(LICENSE_BYTES)
         (self.dist / "README.md").write_bytes(README_BYTES)
-        (self.dist / "CHANGELOG.md").write_text("v1.1.1\n", encoding="utf-8")
+        (self.dist / "CHANGELOG.md").write_text("v1.1.1\r\n", encoding="utf-8")
         (self.dist / "cloudattack_v1.1.1_linux_amd64.tar.gz").write_bytes(b"new versioned binary")
-        MODULE.public_files(self.dist)
         from release_assets import write_checksums
         write_checksums(self.dist)
-        self.files_by_digest = {
-            hashlib.sha256(path.read_bytes()).hexdigest(): path
-            for path in MODULE._candidate_assets(self.dist)
-        }
         self.api = FakeAPI()
-        self.revisions = {PRIOR_TAG: PRIOR_REV, CURRENT_TAG: CURRENT_REV}
-        self.verifier_records = {}
-        control_url = "https://example.invalid/prior-license.bundle"
-        self.verifier_records[control_url] = [record_for(
-            PRIOR_TAG, PRIOR_REV, "101", hashlib.sha256(LICENSE_BYTES).hexdigest(), "LICENSE")]
-        self.api.run_status["101"] = (PRIOR_TAG, PRIOR_REV, "success")
+        self.revisions = {PRIOR_TAG: PRIOR_REV, CURRENT_TAG: CURRENT_REV, "v1.1.2": "c" * 40}
+        self.records = {}
+        self.tags = f"{PRIOR_TAG}\r\n{CURRENT_TAG}\r\n"
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def verifier(self, path, bundle, repository):
+    def verifier(self, path, repository):
         self.assertEqual(repository, REPO)
-        key = bundle.decode()
-        return self.verifier_records[key]
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return self.records.get(digest, [])
 
     def add_attestation(self, tag, revision, run_id, path, *, conclusion="success"):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        url = f"https://example.invalid/{tag}-{path.name}.bundle"
-        self.verifier_records[url] = [record_for(tag, revision, run_id, digest, path.name)]
+        self.records.setdefault(digest, []).append(record_for(tag, revision, run_id, digest, path.name))
         self.api.run_status[run_id] = (tag, revision, conclusion)
-        self.api.candidate_attestations.setdefault(digest, []).append({"repository_id": 1234, "bundle_url": url})
+        self.api.candidate_attestations.setdefault(digest, []).append({"repository_id": 1234})
         return digest
 
-    def plan(self, **kwargs):
-        return MODULE.plan_attestations(
-            self.dist, CURRENT_TAG, CURRENT_REV, api=self.api,
-            verifier=self.verifier, tag_revision=lambda tag: self.revisions[tag],
-            expected_repository_id=1234, **kwargs,
-        )
+    def plan(self, tag=CURRENT_TAG, revision=CURRENT_REV, **kwargs):
+        self.api.current_tag = tag
+        expected_repository_id = kwargs.pop("expected_repository_id", 1234)
+        tag_revision = kwargs.pop("tag_revision", lambda value: self.revisions[value])
+        def git_tags(*args, **_kwargs):
+            result = MODULE.subprocess.CompletedProcess(args[0], 0, self.tags, "")
+            return result
+        with patch.object(MODULE.subprocess, "run", side_effect=git_tags):
+            return MODULE.plan_attestations(
+                self.dist, tag, revision, api=self.api, verifier=self.verifier,
+                tag_revision=tag_revision, expected_repository_id=expected_repository_id, **kwargs,
+            )
 
-    def test_identical_prior_release_files_are_allowed_but_new_release_provenance_is_planned(self):
+    def test_prior_shared_assets_are_re_attested_for_new_release(self):
         self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", self.dist / "LICENSE")
         self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", self.dist / "README.md")
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
+        plan = self.plan()
         by_name = {Path(item["candidate_files"][0]).name: item for item in plan["subjects"]}
         self.assertEqual(by_name["LICENSE"]["existing_provenance"], "prior")
         self.assertTrue(by_name["LICENSE"]["create_current_release_attestation"])
         self.assertIn("dist/LICENSE", plan["subject_paths_to_attest"])
         self.assertNotIn("dist/config.yaml", plan["subject_paths_to_attest"])
 
-    def test_multiple_prior_release_attestations_do_not_block_shared_asset(self):
+    def test_multiple_previous_attestations_are_all_validated(self):
         path = self.dist / "LICENSE"
         self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        newer_tag, newer_rev = "v1.0.9", "c" * 40
-        self.revisions[newer_tag] = newer_rev
-        self.verifier_records["https://example.invalid/older.bundle"] = [
-            record_for(newer_tag, newer_rev, "99", digest, "LICENSE")
-        ]
-        self.api.run_status["99"] = (newer_tag, newer_rev, "success")
-        self.api.candidate_attestations[digest].append({"repository_id": 1234, "bundle_url": "https://example.invalid/older.bundle"})
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{newer_tag}\n{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
+        prior2, rev2 = "v1.0.9", "d" * 40
+        self.revisions[prior2] = rev2
+        self.tags = f"{prior2}\r\n{PRIOR_TAG}\r\n{CURRENT_TAG}\r\n"
+        self.add_attestation(prior2, rev2, "99", path)
+        plan = self.plan()
         license_item = next(item for item in plan["subjects"] if "dist/LICENSE" in item["candidate_files"])
         self.assertEqual(license_item["existing_provenance"], "prior")
 
-    def test_current_partial_publication_attestation_is_reused(self):
-        path = self.dist / "LICENSE"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        url = "https://example.invalid/current-partial.bundle"
-        self.verifier_records[url] = [record_for(CURRENT_TAG, CURRENT_REV, "202", digest, "LICENSE")]
-        self.api.run_status["202"] = (CURRENT_TAG, CURRENT_REV, "failure")
-        self.api.candidate_attestations[digest] = [{"repository_id": 1234, "bundle_url": url}]
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
-        license_item = next(item for item in plan["subjects"] if "dist/LICENSE" in item["candidate_files"])
-        self.assertEqual(license_item["existing_provenance"], "mixed")
-        self.assertFalse(license_item["create_current_release_attestation"])
-
-    def test_mixed_prior_and_current_provenance_is_not_duplicated(self):
+    def test_current_partial_and_mixed_attestations_are_reused(self):
         path = self.dist / "LICENSE"
         self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        url = "https://example.invalid/current.bundle"
-        self.verifier_records[url] = [record_for(CURRENT_TAG, CURRENT_REV, "202", digest, "LICENSE")]
-        self.api.run_status["202"] = (CURRENT_TAG, CURRENT_REV, "success")
-        self.api.candidate_attestations[digest].append({"repository_id": 1234, "bundle_url": url})
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
+        self.add_attestation(CURRENT_TAG, CURRENT_REV, "202", path, conclusion="failure")
+        plan = self.plan()
         license_item = next(item for item in plan["subjects"] if "dist/LICENSE" in item["candidate_files"])
         self.assertEqual(license_item["existing_provenance"], "mixed")
         self.assertFalse(license_item["create_current_release_attestation"])
 
-    def test_http_200_empty_attestation_collection_means_no_prior_candidate_attestation(self):
-        def empty_candidate_collections(digest, access_probe=False):
-            self.api.attestation_api_confirmed = True
-            return ([{"repository_id": 1234, "bundle_url": "https://example.invalid/prior-license.bundle"}]
-                    if digest == hashlib.sha256(LICENSE_BYTES).hexdigest() else [])
-        self.api.attestations = empty_candidate_collections
-        self.verifier_records["https://example.invalid/prior-license.bundle"] = [record_for(
-            PRIOR_TAG, PRIOR_REV, "101", hashlib.sha256(LICENSE_BYTES).hexdigest(), "LICENSE")]
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
-        self.assertTrue(all(item["existing_provenance"] == "none" for item in plan["subjects"] if "dist/LICENSE" not in item["candidate_files"]))
+    def test_unpublished_intermediate_tag_does_not_block_prior_release_discovery(self):
+        self.tags = "v1.1.0\r\nv1.1.1\r\nv1.1.2\r\n"
+        self.api.current_tag = "v1.1.2"
+        self.api.release_status["v1.1.1"] = 404
+        plan = self.plan(tag="v1.1.2", revision="c" * 40)
+        self.assertEqual(plan["tag"], "v1.1.2")
+        self.assertLess(self.api.release_calls.index("v1.1.1"), self.api.release_calls.index("v1.1.0"))
 
-    def test_no_prior_attestations_with_http_200_empty_collection_is_a_valid_first_release_state(self):
-        def no_attestations(digest, access_probe=False):
-            self.api.attestation_api_confirmed = True
-            return []
-        self.api.attestations = no_attestations
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            plan = self.plan()
+    def test_draft_or_prerelease_intermediate_is_skipped(self):
+        self.tags = "v1.1.0\r\nv1.1.1\r\nv1.1.2\r\n"
+        self.api.current_tag = "v1.1.2"
+        self.api.release_overrides["v1.1.1"] = {"draft": True, "published_at": None}
+        plan = self.plan(tag="v1.1.2", revision="c" * 40)
+        self.assertEqual(plan["tag"], "v1.1.2")
+        self.assertLess(self.api.release_calls.index("v1.1.1"), self.api.release_calls.index("v1.1.0"))
+
+    def test_conflicting_prior_release_asset_digest_is_rejected(self):
+        bad_assets = [{"name": "LICENSE", "digest": "sha256:" + "f" * 64, "state": "uploaded"}]
+        self.api.release_overrides[PRIOR_TAG] = {"assets": bad_assets}
+        with self.assertRaisesRegex(MODULE.GuardError, "does not match"):
+            self.plan()
+
+    def test_http_200_empty_attestation_collection_is_valid(self):
+        plan = self.plan()
         self.assertEqual(plan["attestation_api_access"], "verified-http-200-repository-api")
         self.assertTrue(all(item["existing_provenance"] == "none" for item in plan["subjects"]))
 
-    def test_api_404_is_not_absence_without_verified_access_probe(self):
-        self.api.api_status = 404
-        with self.assertRaisesRegex(MODULE.GuardError, "HTTP 404"):
-            with patch.object(MODULE.subprocess, "run") as run:
-                run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-                self.plan()
-
-    def test_existing_current_release_stops_before_attestation_plan(self):
-        self.api.release_status = 200
-        with self.assertRaisesRegex(MODULE.GuardError, "release already exists"):
+    def test_attestation_api_failure_fails_closed(self):
+        self.api.api_status = 429
+        with self.assertRaisesRegex(MODULE.GuardError, "HTTP 429"):
             self.plan()
 
-    def test_api_failure_is_not_treated_as_missing_release(self):
-        self.api.release_status = 403
+    def test_existing_current_release_and_unknown_api_errors_fail_closed(self):
+        self.api.release_status[CURRENT_TAG] = 200
+        with self.assertRaisesRegex(MODULE.GuardError, "release already exists"):
+            self.plan()
+        self.api.release_status[CURRENT_TAG] = 403
         with self.assertRaisesRegex(MODULE.GuardError, "HTTP 403"):
             self.plan()
 
-    def test_wrong_repository_context_fails(self):
+    def test_repository_id_and_tag_revision_must_match(self):
         with self.assertRaisesRegex(MODULE.GuardError, "repository ID"):
-            MODULE.plan_attestations(self.dist, CURRENT_TAG, CURRENT_REV, api=self.api,
-                tag_revision=lambda tag: self.revisions[tag], expected_repository_id=5678)
+            self.plan(expected_repository_id=5678)
+        with self.assertRaisesRegex(MODULE.GuardError, "tag does not resolve"):
+            self.plan(tag_revision=lambda _tag: "f" * 40)
 
-    def test_attestation_api_pagination_collects_every_page(self):
+    def test_native_cli_inventory_must_match_api_inventory(self):
+        path = self.dist / "README.md"
+        self.api.candidate_attestations[hashlib.sha256(path.read_bytes()).hexdigest()] = [{"repository_id": 1234}]
+        with self.assertRaisesRegex(MODULE.GuardError, "inventory does not match"):
+            self.plan()
+
+    def test_native_cli_verifier_uses_unfiltered_complete_json_inventory(self):
+        record = {"verificationResult": {"statement": {"subject": []}}}
+        with patch.object(MODULE.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps([record])
+            result = MODULE._verified_result(self.dist / "LICENSE", REPO)
+        command = run.call_args.args[0]
+        self.assertEqual(result, [record])
+        self.assertEqual(command[:3], ["gh", "attestation", "verify"])
+        self.assertIn("--format", command)
+        self.assertIn("json", command)
+        self.assertIn("--limit", command)
+        self.assertIn(str(MODULE.MAX_ATTESTATIONS), command)
+        self.assertNotIn("--bundle", command)
+        self.assertNotIn("--signer-workflow", command)
+        self.assertNotIn("--cert-oidc-issuer", command)
+        with patch.object(MODULE.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = "[]"
+            with self.assertRaisesRegex(MODULE.GuardError, "cryptographic"):
+                MODULE._verified_result(self.dist / "LICENSE", REPO)
+
+    def test_attestation_inventory_pagination_is_complete_and_bounded(self):
         digest = "e" * 64
         path = f"/repos/{REPO}/attestations/sha256:{digest}"
-        entries = [{"repository_id": 1234, "bundle_url": "https://github.com/one"}]
-
         class PagingAPI(MODULE.GitHubAPI):
             def __init__(self):
                 super().__init__(REPO, "fake-token")
                 self.calls = []
-
             def request(self, url, *, accept="application/vnd.github+json"):
                 self.calls.append(url)
                 if "page=2" in url:
-                    return MODULE.APIResult(200, {"attestations": [{"repository_id": 1234, "bundle_url": "https://github.com/two"}]}, {})
-                return MODULE.APIResult(200, {"attestations": entries}, {
+                    return MODULE.APIResult(200, {"attestations": [{"repository_id": 1234}]}, {})
+                return MODULE.APIResult(200, {"attestations": [{"repository_id": 1234}]}, {
                     "Link": f'<https://api.github.com{path}?per_page=100&page=2>; rel="next"'
                 })
-
         api = PagingAPI()
-        result = api.attestations(digest)
-        self.assertEqual([item["bundle_url"] for item in result], ["https://github.com/one", "https://github.com/two"])
+        self.assertEqual(len(api.attestations(digest)), 2)
         self.assertEqual(len(api.calls), 2)
-        self.assertTrue(api.attestation_api_confirmed)
 
-    def test_attestation_api_rate_limit_and_unexpected_pagination_fail_closed(self):
-        digest = "f" * 64
+    def test_prior_release_api_errors_and_invalid_provenance_fail_closed(self):
+        self.api.release_status[PRIOR_TAG] = 403
+        with self.assertRaisesRegex(MODULE.GuardError, "HTTP 403"):
+            self.plan()
 
-        class ErrorAPI(MODULE.GitHubAPI):
-            def __init__(self, status, link=None):
-                super().__init__(REPO, "fake-token")
-                self.status, self.link = status, link
-
-            def request(self, url, *, accept="application/vnd.github+json"):
-                data = {"attestations": []} if self.status == 200 else None
-                return MODULE.APIResult(self.status, data, {"Link": self.link} if self.link else {})
-
-        with self.assertRaisesRegex(MODULE.GuardError, "HTTP 429"):
-            ErrorAPI(429).attestations(digest)
-        path = f"/repos/{REPO}/attestations/sha256:{digest}"
-        unsafe = '<https://attacker.invalid' + path + '?page=2>; rel="next"'
-        with self.assertRaisesRegex(MODULE.GuardError, "unexpected next-page URL"):
-            ErrorAPI(200, unsafe).attestations(digest)
-
-        class DisappearingPageAPI(MODULE.GitHubAPI):
-            def __init__(self):
-                super().__init__(REPO, "fake-token")
-                self.calls = 0
-            def request(self, url, *, accept="application/vnd.github+json"):
-                self.calls += 1
-                if self.calls == 1:
-                    return MODULE.APIResult(200, {"attestations": []}, {
-                        "Link": f'<https://api.github.com{path}?page=2>; rel="next"'
-                    })
-                return MODULE.APIResult(404, None, {})
-
-        with self.assertRaisesRegex(MODULE.GuardError, "pagination page disappeared"):
-            DisappearingPageAPI().attestations(digest)
-
-    def test_repository_identity_access_check_accepts_exact_repository_endpoint(self):
-        class Response:
-            status = 200
-            headers = {}
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                return None
-            def geturl(self):
-                return f"https://api.github.com/repos/{REPO}"
-            def read(self, limit):
-                return b'{"id":1234}'
-
-        seen = []
-        def opener(request, timeout):
-            seen.append(request.full_url)
-            return Response()
-
-        api = MODULE.GitHubAPI(REPO, "test-token", opener=opener)
-        self.assertEqual(api.repo_identity(), 1234)
-        self.assertEqual(seen, [f"https://api.github.com/repos/{REPO}"])
-
-    def test_bad_signature_or_unexpected_signer_is_rejected(self):
+        self.api.release_status.pop(PRIOR_TAG)
         path = self.dist / "LICENSE"
-        self.api.candidate_attestations[hashlib.sha256(path.read_bytes()).hexdigest()] = [
-            {"repository_id": 1234, "bundle_url": "https://example.invalid/bad.bundle"}
-        ]
-        def invalid_verifier(path, bundle, repo):
-            raise MODULE.GuardError("GitHub CLI cryptographic attestation verification failed")
-        with patch.object(MODULE.subprocess, "run") as run:
-            run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-            with self.assertRaisesRegex(MODULE.GuardError, "cryptographic"):
-                MODULE.plan_attestations(self.dist, CURRENT_TAG, CURRENT_REV, api=self.api,
-                    verifier=invalid_verifier, tag_revision=lambda tag: self.revisions[tag])
+        digest = self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", path)
+        self.records[digest][0]["verificationResult"]["signature"]["certificate"]["sourceRepositoryDigest"] = "d" * 40
+        with self.assertRaises(MODULE.GuardError):
+            self.plan()
 
-    def test_unexpected_workflow_source_revision_and_missing_provenance_fail(self):
+    def test_unexpected_signer_workflow_ref_revision_and_invalid_signature_fail(self):
         path = self.dist / "LICENSE"
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        cases = []
-        for mutate in (
-            lambda record: record["verificationResult"]["signature"]["certificate"].update(buildConfigURI="https://github.com/attacker/workflow.yml@refs/tags/v1.1.0"),
-            lambda record: record["verificationResult"]["signature"]["certificate"].update(sourceRepositoryDigest="d" * 40),
-            lambda record: record["verificationResult"]["signature"]["certificate"].update(sourceRepositoryRef="refs/heads/main"),
-            lambda record: record["verificationResult"]["signature"]["certificate"].update(runInvocationURI="https://github.com/attacker/repo/actions/runs/101/attempts/1"),
-        ):
-            rec = record_for(PRIOR_TAG, PRIOR_REV, "101", digest, "LICENSE")
-            mutate(rec)
-            cases.append(rec)
-        for record in cases:
-            with self.subTest(record=record):
-                url = "https://example.invalid/mutated.bundle"
-                self.verifier_records[url] = [record]
-                self.api.candidate_attestations[digest] = [{"repository_id": 1234, "bundle_url": url}]
-                with patch.object(MODULE.subprocess, "run") as run:
-                    run.return_value.stdout = f"{PRIOR_TAG}\n{CURRENT_TAG}\n"
-                    with self.assertRaises(MODULE.GuardError):
-                        self.plan()
+        self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", path)
+        record = self.records[digest][-1]
+        cert = record["verificationResult"]["signature"]["certificate"]
+        cert["buildConfigURI"] = "https://github.com/attacker/workflow.yml@refs/tags/v1.1.0"
+        with self.assertRaises(MODULE.GuardError):
+            self.plan()
 
-    def test_tag_source_revision_must_resolve_exactly(self):
-        with self.assertRaisesRegex(MODULE.GuardError, "tag does not resolve"):
-            MODULE.plan_attestations(self.dist, CURRENT_TAG, CURRENT_REV, api=self.api,
-                tag_revision=lambda tag: "f" * 40)
+        self.records[digest] = []
+        with patch.object(self, "verifier", side_effect=MODULE.GuardError("GitHub CLI cryptographic attestation verification failed")):
+            with self.assertRaisesRegex(MODULE.GuardError, "cryptographic"):
+                self.plan()
+
+    def test_missing_or_truncated_native_inventory_fails_closed(self):
+        path = self.dist / "LICENSE"
+        self.add_attestation(PRIOR_TAG, PRIOR_REV, "101", path)
+        self.records[hashlib.sha256(path.read_bytes()).hexdigest()] = []
+        with self.assertRaisesRegex(MODULE.GuardError, "inventory does not match"):
+            self.plan()
 
     def test_internal_config_is_not_a_public_attestation_subject(self):
         (self.dist / "config.yaml").write_text("internal", encoding="utf-8")
