@@ -16,10 +16,21 @@ concurrency:
 
 jobs:
   verify:
+    needs: retained-container-image-regression
+    if: always()
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
+      - name: Require the retained-image regression on its correction PR
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.ref == 'fix/ca16-rq3c-archive-manifest-identity' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          REGRESSION_RESULT: ${{ needs['retained-container-image-regression'].result }}
+        run: test "$REGRESSION_RESULT" = success
+
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -91,3 +102,240 @@ jobs:
           set -euo pipefail
           go build -trimpath -o "$RUNNER_TEMP/cloudattack" ./cmd/cloudattack
           bash scripts/qualify-cli.sh "$RUNNER_TEMP/cloudattack"
+
+  retained-container-image-regression:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.ref == 'fix/ca16-rq3c-archive-manifest-identity' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the correction without a persisted token
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Retrieve and verify exact retained RC3C container artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: "47397510120"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import zipfile
+          from datetime import datetime, timezone
+          from pathlib import Path, PurePosixPath
+
+          run_id = os.environ["SOURCE_RUN_ID"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          temp = Path(os.environ["RUNNER_TEMP"]) / "retained-container-artifacts"
+          temp.mkdir(parents=True, exist_ok=False)
+          run_path = temp / "source-run.json"
+          jobs_path = temp / "source-jobs.json"
+          with run_path.open("wb") as source_run:
+              subprocess.run(
+                  ["gh", "api", f"repos/{repository}/actions/runs/{run_id}"],
+                  check=True, stdout=source_run,
+              )
+          with jobs_path.open("wb") as source_jobs:
+              subprocess.run(
+                  ["gh", "api", f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100"],
+                  check=True, stdout=source_jobs,
+              )
+          run = json.loads(run_path.read_text(encoding="utf-8"))
+          jobs = json.loads(jobs_path.read_text(encoding="utf-8")).get("jobs", [])
+          if run.get("head_sha") != "5862f5a61ca865170a2fca8566a32d114ba90e97":
+              raise SystemExit("source container run does not use the immutable v1.1.0 source revision")
+          required_jobs = {
+              "qualify (ubuntu-latest, amd64)",
+              "qualify (ubuntu-24.04-arm, arm64)",
+          }
+          successful_jobs = {
+              item.get("name") for item in jobs
+              if item.get("status") == "completed" and item.get("conclusion") == "success"
+          }
+          if not required_jobs.issubset(successful_jobs):
+              raise SystemExit("both original container qualification jobs must have succeeded")
+          listing_path = temp / "artifact-list.json"
+          with listing_path.open("wb") as listing:
+              subprocess.run(
+                  ["gh", "api", f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"],
+                  check=True, stdout=listing,
+              )
+          listing = json.loads(listing_path.read_text(encoding="utf-8"))
+          expected_names = {"qualified-container-amd64", "qualified-container-arm64"}
+          matches = {name: [] for name in expected_names}
+          for item in listing.get("artifacts", []):
+              if item.get("name") in matches:
+                  matches[item["name"]].append(item)
+          if any(len(items) != 1 for items in matches.values()):
+              raise SystemExit("source run must contain exactly one qualified artifact per architecture")
+
+          now = datetime.now(timezone.utc)
+          for name in sorted(expected_names):
+              item = matches[name][0]
+              if item.get("workflow_run", {}).get("id") != int(run_id):
+                  raise SystemExit(f"{name} is not attached to the approved source workflow run")
+              if item.get("expired") is not False:
+                  raise SystemExit(f"{name} is expired or its expiry state is unknown")
+              expiry = datetime.fromisoformat(item["expires_at"].replace("Z", "+00:00"))
+              if expiry <= now:
+                  raise SystemExit(f"{name} has expired")
+              api_digest = item.get("digest")
+              if not isinstance(api_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", api_digest):
+                  raise SystemExit(f"{name} has no verifiable GitHub artifact archive digest")
+              archive_zip = temp / f"{name}.zip"
+              curl_config = "\n".join((
+                  'header = "Accept: application/vnd.github+json"',
+                  f'header = "Authorization: Bearer {os.environ["GH_TOKEN"]}"',
+                  "fail", "location", "silent", "show-error", "max-redirs = 3", 'proto-redir = "=https"',
+                  f'output = "{archive_zip}"',
+                  f'url = "https://api.github.com/repos/{repository}/actions/artifacts/{item["id"]}/zip"',
+              ))
+              subprocess.run([
+                  "curl", "--config", "-",
+              ], input=curl_config, text=True, check=True)
+              if archive_zip.stat().st_size > 1024 * 1024 * 1024:
+                  raise SystemExit(f"{name} compressed archive exceeds the 1 GiB limit")
+              digest = hashlib.sha256()
+              with archive_zip.open("rb") as source:
+                  for block in iter(lambda: source.read(1024 * 1024), b""):
+                      digest.update(block)
+              actual_digest = "sha256:" + digest.hexdigest()
+              if actual_digest != api_digest:
+                  raise SystemExit(f"{name} downloaded archive digest does not match GitHub metadata")
+              arch = name.rsplit("-", 1)[1]
+              destination = temp / arch
+              destination.mkdir()
+              total_size = 0
+              with zipfile.ZipFile(archive_zip) as package:
+                  entries = package.infolist()
+                  if len(entries) > 100_000:
+                      raise SystemExit(f"{name} contains too many files")
+                  for entry in entries:
+                      member = PurePosixPath(entry.filename)
+                      mode = entry.external_attr >> 16
+                      if member.is_absolute() or ".." in member.parts or "\\" in entry.filename or stat.S_ISLNK(mode):
+                          raise SystemExit(f"{name} contains an unsafe archive path")
+                      total_size += entry.file_size
+                      if total_size > 1024 * 1024 * 1024:
+                          raise SystemExit(f"{name} exceeds the 1 GiB extraction limit")
+                      target = destination.joinpath(*member.parts)
+                      if not target.resolve().is_relative_to(destination.resolve()):
+                          raise SystemExit(f"{name} contains a path outside its extraction directory")
+                      if entry.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                      else:
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with package.open(entry) as source, target.open("xb") as output:
+                              shutil.copyfileobj(source, output)
+              print(json.dumps({
+                  "source_run_id": run_id,
+                  "source_revision": run["head_sha"],
+                  "source_run_event": run.get("event"),
+                  "source_run_conclusion": run.get("conclusion"),
+                  "artifact_name": name,
+                  "artifact_id": item["id"],
+                  "artifact_archive_digest": api_digest,
+                  "artifact_archive_bytes": archive_zip.stat().st_size,
+                  "expires_at": item["expires_at"],
+                  "expired": item["expired"],
+              }, sort_keys=True))
+              archive_zip.unlink()
+          PY
+
+          for arch in amd64 arm64; do
+            python3 -B scripts/verify-container-artifacts.py \
+              --directory "$RUNNER_TEMP/retained-container-artifacts/$arch" \
+              --tag v1.1.0 \
+              --revision 5862f5a61ca865170a2fca8566a32d114ba90e97 \
+              --architecture "$arch"
+          done
+
+      - name: Load and verify both retained images on the AMD64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          version = json.loads(subprocess.check_output(["docker", "version", "--format", "{{json .}}"], text=True))
+          info = json.loads(subprocess.check_output(["docker", "info", "--format", "{{json .}}"], text=True))
+          server = version.get("Server", {})
+          print(json.dumps({
+              "docker_client_version": version.get("Client", {}).get("Version"),
+              "docker_client_api": version.get("Client", {}).get("ApiVersion"),
+              "docker_server_version": (server.get("Version") or {}).get("Version") if isinstance(server.get("Version"), dict) else server.get("Version"),
+              "docker_server_api": server.get("ApiVersion"),
+              "image_store_driver": info.get("Driver"),
+              "image_store_driver_status": info.get("DriverStatus"),
+              "server_architecture": info.get("Architecture"),
+              "server_os": info.get("OSType"),
+              "runner_architecture": os.uname().machine,
+          }, sort_keys=True))
+          PY
+
+          legacy="$RUNNER_TEMP/container_image_identity_v1_1_0.py"
+          git show 5862f5a61ca865170a2fca8566a32d114ba90e97:scripts/container_image_identity.py > "$legacy"
+
+          for arch in amd64 arm64; do
+            directory="$RUNNER_TEMP/retained-container-artifacts/$arch"
+            docker load --input "$directory/cloudattack-image-$arch.tar"
+            python3 -B - "$arch" "$directory" "$legacy" <<'PY'
+          import importlib.util
+          import json
+          import sys
+          from pathlib import Path
+          from unittest.mock import patch
+
+          arch, directory, legacy_path = sys.argv[1:]
+          sys.path.insert(0, "scripts")
+          import container_image_identity as corrected
+          old_spec = importlib.util.spec_from_file_location("legacy_container_identity", legacy_path)
+          legacy = importlib.util.module_from_spec(old_spec)
+          old_spec.loader.exec_module(legacy)
+          reference = f"cloudattack:qualified-{arch}"
+          snapshot = corrected._docker_snapshot(reference)
+          allowlisted = {key: snapshot.get(key) for key in (
+              "id", "descriptor", "repo_tags", "repo_digests", "os", "architecture",
+              "rootfs_type", "rootfs_diff_ids", "labels", "user", "entrypoint",
+          )}
+          print(json.dumps({"loaded_image_evidence": allowlisted}, sort_keys=True))
+          identity = json.loads((Path(directory) / f"container-identity-{arch}.json").read_text(encoding="utf-8"))
+          identities = {identity.get("config_digest"), (identity.get("output_descriptor") or {}).get("digest")}
+          selected = identity.get("selected_platform_manifest")
+          if isinstance(selected, dict):
+              identities.add(selected.get("digest"))
+          identities.discard(None)
+          with patch.object(legacy, "_docker_snapshot", return_value=snapshot):
+              try:
+                  legacy.verify_loaded_image(Path(directory), arch)
+              except ValueError as error:
+                  expected_old_rejection = snapshot.get("id") not in identities and snapshot.get("id") == identity.get("archive", {}).get("platform_manifest_digest")
+                  if not expected_old_rejection:
+                      raise
+                  print(json.dumps({"legacy_verifier": "rejected_archive_platform_manifest_as_expected", "error": str(error)}, sort_keys=True))
+              else:
+                  if snapshot.get("id") not in identities:
+                      raise SystemExit("legacy verifier unexpectedly accepted an unqualified image ID")
+                  print(json.dumps({"legacy_verifier": "accepted_existing_typed_identity"}, sort_keys=True))
+          PY
+            python3 -B scripts/container_image_identity.py verify-loaded \
+              --directory "$directory" --architecture "$arch"
+          done
+
+          python3 -B scripts/test_container_image_identity.py

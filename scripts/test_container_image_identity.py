@@ -6,14 +6,17 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from container_image_identity import (
+    archive_identity_matches,
     build_metadata_diagnostic,
     inspect_docker_archive,
     inspect_oci_archive,
     sanitize_build_metadata,
     validate_config,
     validate_image_identity,
+    verify_loaded_image,
 )
 from enrich_runtime_sbom import CLOUDATTACK_LICENSE
 
@@ -320,6 +323,7 @@ class ContainerImageIdentityTests(unittest.TestCase):
             add_tar_file(archive, f"blobs/sha256/{layer_digest.removeprefix('sha256:')}", self.layer)
         result = inspect_oci_archive(oci, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
         self.assertEqual(result["platform_manifest_digest"], manifest_digest)
+        self.assertEqual(result["platform_manifest_size"], len(manifest_bytes))
         self.assertEqual(result["config_digest"], config_digest)
         self.assertEqual(result["executable_sha256"], hashlib.sha256(b"verified cloudattack executable").hexdigest())
 
@@ -492,6 +496,229 @@ class ContainerImageIdentityTests(unittest.TestCase):
             add_tar_file(output, f"blobs/sha256/{layer_digest.removeprefix('sha256:')}", self.layer)
         with self.assertRaisesRegex(ValueError, "descriptor digest and size"):
             inspect_oci_archive(broken, config_digest, VERSION, REVISION, ARCH, IMAGE_REF)
+
+
+class LoadedImageVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="cloudattack-loaded-image-")
+        self.directory = Path(self.temp.name)
+        self.architecture = "arm64"
+        self.reference = "cloudattack:qualified-arm64"
+        self.layer = make_layer()
+        self.config = make_config(self.architecture, self.layer)
+        self.config_digest = sha(self.config)
+        self.revision = REVISION
+        self.version = VERSION
+        self.archive = self.directory / "cloudattack-image-arm64.tar"
+        self.identity_path = self.directory / "container-identity-arm64.json"
+        self.record_path = self.directory / "container-image-arm64.json"
+        self._write_oci_fixture()
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _write_oci_fixture(self, *, duplicate_platform: bool = False) -> None:
+        layer_digest = sha(self.layer)
+        manifest = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": self.config_digest,
+                "size": len(self.config),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": len(self.layer),
+            }],
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        self.manifest_digest = sha(manifest_bytes)
+        descriptor = {
+            "mediaType": manifest["mediaType"],
+            "digest": self.manifest_digest,
+            "size": len(manifest_bytes),
+            "platform": {"os": "linux", "architecture": self.architecture},
+        }
+        index = {"schemaVersion": 2, "manifests": [descriptor, *([descriptor] if duplicate_platform else [])]}
+        index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
+        with tarfile.open(self.archive, "w:") as output:
+            add_tar_file(output, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+            add_tar_file(output, "index.json", index_bytes)
+            add_tar_file(output, f"blobs/sha256/{self.manifest_digest.removeprefix('sha256:')}", manifest_bytes)
+            add_tar_file(output, f"blobs/sha256/{self.config_digest.removeprefix('sha256:')}", self.config)
+            add_tar_file(output, f"blobs/sha256/{layer_digest.removeprefix('sha256:')}", self.layer)
+
+        archive_identity = inspect_oci_archive(
+            self.archive, self.config_digest, self.version, self.revision,
+            self.architecture, self.reference,
+        )
+        labels = {
+            "org.opencontainers.image.version": self.version,
+            "org.opencontainers.image.revision": self.revision,
+            "org.opencontainers.image.licenses": CLOUDATTACK_LICENSE,
+        }
+        self.snapshot = {
+            "id": self.config_digest,
+            "image_reference": self.reference,
+            "repo_tags": [self.reference],
+            "repo_digests": [],
+            "os": "linux",
+            "architecture": self.architecture,
+            "rootfs_diff_ids": archive_identity["layer_diff_ids"],
+            "labels": labels,
+            "user": "65532:65532",
+            "entrypoint": ["/cloudattack"],
+            "descriptor": None,
+        }
+        self.identity = {
+            "image_reference": self.reference,
+            "platform": f"linux/{self.architecture}",
+            "config_digest": self.config_digest,
+            "output_descriptor": {
+                "digest": sha(b"buildx descriptor"),
+                "media_type": "application/vnd.oci.image.manifest.v1+json",
+                "size": 900,
+            },
+            "selected_platform_manifest": None,
+            "docker_inspect_after": {"labels": labels},
+            "rootfs_diff_ids": archive_identity["layer_diff_ids"],
+            "archive": archive_identity,
+        }
+        self._write_evidence()
+
+    def _write_evidence(self) -> None:
+        identity_bytes = json.dumps(self.identity, sort_keys=True, separators=(",", ":")).encode()
+        self.identity_path.write_bytes(identity_bytes)
+        record = {
+            "release_tag": f"v{self.version}",
+            "source_revision": self.revision,
+            "platform": f"linux/{self.architecture}",
+            "image_reference": self.reference,
+            "image_archive": self.archive.name,
+            "image_archive_sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+            "image_identity_file": self.identity_path.name,
+            "image_identity_sha256": hashlib.sha256(identity_bytes).hexdigest(),
+        }
+        self.record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    def _loaded_snapshot(self, *, image_id: str | None = None, descriptor: dict | None = None) -> dict:
+        value = dict(self.snapshot)
+        value["id"] = image_id or self.manifest_digest
+        value["descriptor"] = descriptor or {
+            "digest": self.manifest_digest,
+            "media_type": "application/vnd.oci.image.manifest.v1+json",
+            "size": self.identity["archive"]["platform_manifest_size"],
+        }
+        return value
+
+    def test_accepts_verified_archive_platform_manifest_loaded_on_amd64_runner(self) -> None:
+        with patch("container_image_identity._docker_snapshot", return_value=self._loaded_snapshot()):
+            result = verify_loaded_image(self.directory, "arm64")
+        self.assertEqual(result["id"], self.manifest_digest)
+
+    def test_rejects_unknown_digest_or_missing_loaded_descriptor(self) -> None:
+        unknown = self._loaded_snapshot(image_id=sha(b"unknown"))
+        missing = self._loaded_snapshot()
+        missing["descriptor"] = None
+        for snapshot in (unknown, missing):
+            with self.subTest(snapshot=snapshot["id"]):
+                with patch("container_image_identity._docker_snapshot", return_value=snapshot):
+                    with self.assertRaises(ValueError):
+                        verify_loaded_image(self.directory, "arm64")
+
+    def test_rejects_incorrect_loaded_descriptor_digest_media_type_or_size(self) -> None:
+        for key, value in (
+            ("digest", sha(b"wrong manifest")),
+            ("media_type", "application/vnd.docker.distribution.manifest.v2+json"),
+            ("size", self.identity["archive"]["platform_manifest_size"] + 1),
+        ):
+            snapshot = self._loaded_snapshot()
+            snapshot["descriptor"][key] = value
+            with self.subTest(field=key):
+                with patch("container_image_identity._docker_snapshot", return_value=snapshot):
+                    with self.assertRaises(ValueError):
+                        verify_loaded_image(self.directory, "arm64")
+
+    def test_rejects_tampered_archive_configuration_or_layers(self) -> None:
+        original = self.archive.read_bytes()
+        tampered_layer = bytearray(self.layer)
+        tampered_layer[-1] ^= 1
+        cases = (
+            (b'"architecture":"arm64"', b'"architecture":"amd64"'),
+            (b"verified cloudattack executable", b"tampered cloudattack executable"),
+            (self.layer, bytes(tampered_layer)),
+        )
+        for marker, replacement in cases:
+            self.assertIn(marker, original)
+            self.archive.write_bytes(original.replace(marker, replacement, 1))
+            record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            record["image_archive_sha256"] = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+            self.record_path.write_text(json.dumps(record), encoding="utf-8")
+            with patch("container_image_identity._docker_snapshot", return_value=self._loaded_snapshot()):
+                with self.assertRaises(ValueError):
+                    verify_loaded_image(self.directory, "arm64")
+            self.archive.write_bytes(original)
+            self._write_evidence()
+
+    def test_rejects_wrong_platform_reference_and_changed_runtime_configuration(self) -> None:
+        cases = (
+            ("os", "windows"),
+            ("architecture", "amd64"),
+            ("image_reference", "cloudattack:other"),
+            ("rootfs_diff_ids", [sha(b"different rootfs")]),
+            ("user", "0:0"),
+            ("entrypoint", ["/other"]),
+            ("labels", {}),
+        )
+        for key, value in cases:
+            snapshot = self._loaded_snapshot()
+            snapshot[key] = value
+            with self.subTest(field=key):
+                with patch("container_image_identity._docker_snapshot", return_value=snapshot):
+                    with self.assertRaises(ValueError):
+                        verify_loaded_image(self.directory, "arm64")
+
+    def test_rejects_ambiguous_archive_platform_relationship(self) -> None:
+        with self.assertRaisesRegex(ValueError, "exactly one descriptor"):
+            self._write_oci_fixture(duplicate_platform=True)
+
+    def test_accepts_existing_config_and_buildx_descriptor_identities(self) -> None:
+        config_snapshot = dict(self.snapshot)
+        with patch("container_image_identity._docker_snapshot", return_value=config_snapshot):
+            self.assertEqual(verify_loaded_image(self.directory, "arm64")["id"], self.config_digest)
+
+        descriptor_snapshot = self._loaded_snapshot(
+            image_id=self.identity["output_descriptor"]["digest"],
+            descriptor=self.identity["output_descriptor"],
+        )
+        with patch("container_image_identity._docker_snapshot", return_value=descriptor_snapshot):
+            self.assertEqual(verify_loaded_image(self.directory, "arm64")["id"], descriptor_snapshot["id"])
+
+    def test_accepts_existing_selected_platform_manifest_identity(self) -> None:
+        selected = {
+            "digest": self.manifest_digest,
+            "media_type": "application/vnd.oci.image.manifest.v1+json",
+            "size": self.identity["archive"]["platform_manifest_size"],
+            "platform": "linux/arm64",
+        }
+        self.identity["selected_platform_manifest"] = selected
+        self._write_evidence()
+        snapshot = self._loaded_snapshot()
+        with patch("container_image_identity._docker_snapshot", return_value=snapshot):
+            self.assertEqual(verify_loaded_image(self.directory, "arm64")["id"], self.manifest_digest)
+
+    def test_archive_evidence_compatibility_only_allows_legacy_missing_oci_size(self) -> None:
+        observed = self.identity["archive"]
+        legacy = dict(observed)
+        legacy.pop("platform_manifest_size")
+        self.assertTrue(archive_identity_matches(legacy, observed))
+        wrong_size = dict(legacy, platform_manifest_size=observed["platform_manifest_size"] + 1)
+        self.assertFalse(archive_identity_matches(wrong_size, observed))
+        wrong_other_field = dict(legacy)
+        wrong_other_field.pop("config_digest")
+        self.assertFalse(archive_identity_matches(wrong_other_field, observed))
 
 
 if __name__ == "__main__":

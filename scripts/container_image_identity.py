@@ -360,6 +360,7 @@ def inspect_oci_archive(archive_path: Path, expected_config_digest: str | None, 
                 "docker_compat_manifest_sha256": docker_manifest_sha256,
                 "platform_manifest_digest": index_digest,
                 "platform_manifest_media_type": index_descriptor.get("mediaType"),
+                "platform_manifest_size": index_descriptor.get("size"),
                 "config_digest": config_digest,
                 "config_size": len(config_bytes),
                 "layer_digests": layer_digests,
@@ -378,6 +379,24 @@ def _digest(value: object, field: str) -> str:
     if not isinstance(value, str) or not HEX.fullmatch(value):
         raise ValueError(f"{field} is missing or is not a sha256 digest")
     return value
+
+
+def archive_identity_matches(qualified: object, observed: object) -> bool:
+    """Compare retained archive evidence, allowing only the pre-size OCI schema."""
+    if not isinstance(qualified, dict) or not isinstance(observed, dict):
+        return False
+    missing = set(observed) - set(qualified)
+    legacy_oci_size = (
+        missing == {"platform_manifest_size"}
+        and observed.get("archive_format") == "oci-layout"
+        and isinstance(observed.get("platform_manifest_size"), int)
+        and observed.get("platform_manifest_size", 0) > 0
+    )
+    if missing and not legacy_oci_size:
+        return False
+    if set(qualified) - set(observed):
+        return False
+    return all(observed.get(key) == value for key, value in qualified.items())
 
 
 def validate_image_identity(build_metadata: dict, before: dict, after: dict, archive: dict, *, image_reference: str, architecture: str) -> dict:
@@ -711,6 +730,40 @@ def verify_loaded_image(directory: Path, architecture: str) -> dict:
     identity = json.loads(identity_path.read_text(encoding="utf-8"))
     record = json.loads(record_path.read_text(encoding="utf-8"))
     reference = f"cloudattack:qualified-{architecture}"
+    expected_archive_name = f"cloudattack-image-{architecture}.tar"
+    if record.get("image_archive") != expected_archive_name:
+        raise ValueError("qualified image archive path is unexpected")
+    archive_path = directory / expected_archive_name
+    if not archive_path.is_file() or sha256_file(archive_path).removeprefix("sha256:") != record.get("image_archive_sha256"):
+        raise ValueError("loaded image archive digest differs from the qualified artifact record")
+    if record.get("image_identity_file") != identity_path.name or sha256_file(identity_path).removeprefix("sha256:") != record.get("image_identity_sha256"):
+        raise ValueError("loaded image identity evidence differs from the qualified artifact record")
+    version = record.get("release_tag", "")
+    if not isinstance(version, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError("qualified image record has an invalid release tag")
+    version = version[1:]
+    revision = record.get("source_revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("qualified image record has an invalid source revision")
+    if identity.get("image_reference") != reference or identity.get("platform") != f"linux/{architecture}":
+        raise ValueError("qualified image identity does not match the requested reference and platform")
+    if record.get("image_reference") != reference or record.get("platform") != f"linux/{architecture}":
+        raise ValueError("qualified image record does not match the requested reference and platform")
+    with tarfile.open(archive_path, "r:") as image_archive:
+        names = set(index_tar_members(image_archive))
+    if "oci-layout" in names or "index.json" in names:
+        verified_archive = inspect_oci_archive(
+            archive_path, identity.get("config_digest"), version, revision, architecture, reference,
+        )
+    else:
+        verified_archive = inspect_docker_archive(
+            archive_path, reference, identity.get("config_digest"), version, revision, architecture,
+        )
+    recorded_archive = identity.get("archive")
+    if not archive_identity_matches(recorded_archive, verified_archive):
+        raise ValueError("loaded image archive does not match the independently reverified qualification evidence")
+    if verified_archive.get("config_digest") != identity.get("config_digest"):
+        raise ValueError("loaded image archive configuration differs from the qualified configuration")
     current = _docker_snapshot(reference)
     current_id = current.get("id")
     config_digest = identity.get("config_digest")
@@ -720,15 +773,42 @@ def verify_loaded_image(directory: Path, architecture: str) -> dict:
         loaded_kind = "config"
     elif current_id == output_descriptor.get("digest"):
         loaded_kind = "descriptor"
-        if current.get("descriptor", {}).get("digest") != current_id or current.get("descriptor", {}).get("media_type") != output_descriptor.get("media_type"):
+        if (
+            current.get("descriptor", {}).get("digest") != current_id
+            or current.get("descriptor", {}).get("media_type") != output_descriptor.get("media_type")
+            or current.get("descriptor", {}).get("size") != output_descriptor.get("size")
+        ):
             raise ValueError("loaded image descriptor ID is not independently identified by Docker")
     elif isinstance(selected_manifest, dict) and current_id == selected_manifest.get("digest"):
         loaded_kind = "platform-manifest"
-        if current.get("descriptor", {}).get("digest") != current_id or current.get("descriptor", {}).get("media_type") != selected_manifest.get("media_type"):
+        if (
+            current.get("descriptor", {}).get("digest") != current_id
+            or current.get("descriptor", {}).get("media_type") != selected_manifest.get("media_type")
+            or current.get("descriptor", {}).get("size") != selected_manifest.get("size")
+        ):
             raise ValueError("loaded platform manifest ID is not independently identified by Docker")
+    elif (
+        verified_archive.get("archive_format") == "oci-layout"
+        and current_id == verified_archive.get("platform_manifest_digest")
+    ):
+        archive_descriptor = {
+            "digest": verified_archive.get("platform_manifest_digest"),
+            "media_type": verified_archive.get("platform_manifest_media_type"),
+            "size": verified_archive.get("platform_manifest_size"),
+        }
+        loaded_descriptor = current.get("descriptor")
+        if (
+            not isinstance(loaded_descriptor, dict)
+            or loaded_descriptor.get("digest") != archive_descriptor["digest"]
+            or loaded_descriptor.get("media_type") != archive_descriptor["media_type"]
+            or not isinstance(archive_descriptor["size"], int)
+            or loaded_descriptor.get("size") != archive_descriptor["size"]
+        ):
+            raise ValueError("loaded archive platform manifest ID lacks matching Docker descriptor evidence")
+        loaded_kind = "archive-platform-manifest"
     else:
         raise ValueError(f"loaded Docker image ID {current_id!r} is not the qualified config, manifest, or index identity")
-    if reference not in current.get("repo_tags", []):
+    if current.get("image_reference") != reference or reference not in current.get("repo_tags", []):
         raise ValueError("loaded image does not retain its exact qualified tag")
     if current.get("os") != "linux" or current.get("architecture") != architecture:
         raise ValueError("loaded image platform differs from the qualified platform")
@@ -740,10 +820,18 @@ def verify_loaded_image(directory: Path, architecture: str) -> dict:
         raise ValueError("loaded image runtime identity is not the qualified non-root executable")
     descriptor = output_descriptor
     loaded_descriptor = current.get("descriptor")
-    expected_descriptor = selected_manifest if loaded_kind == "platform-manifest" else descriptor
+    if loaded_kind == "archive-platform-manifest":
+        expected_descriptor = {
+            "digest": verified_archive["platform_manifest_digest"],
+            "media_type": verified_archive["platform_manifest_media_type"],
+            "size": verified_archive["platform_manifest_size"],
+        }
+    else:
+        expected_descriptor = selected_manifest if loaded_kind == "platform-manifest" else descriptor
     if loaded_descriptor is not None and (
         loaded_descriptor.get("digest") != expected_descriptor.get("digest")
         or loaded_descriptor.get("media_type") != expected_descriptor.get("media_type")
+        or loaded_descriptor.get("size") != expected_descriptor.get("size")
     ):
         raise ValueError("loaded image descriptor differs from the qualified manifest or index descriptor")
     print(json.dumps({"platform": f"linux/{architecture}", "docker_image_id": current["id"], "id_kind": loaded_kind, "release_revision": record.get("source_revision")}, sort_keys=True))
