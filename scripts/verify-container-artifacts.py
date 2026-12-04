@@ -13,7 +13,7 @@ from enrich_runtime_sbom import (
     YAML_LICENSE,
     verify_container_image_package,
 )
-from container_image_identity import index_tar_members, inspect_docker_archive, inspect_oci_archive
+from container_image_identity import archive_identity_matches, index_tar_members, inspect_docker_archive, inspect_oci_archive
 
 
 ARCHITECTURES = ("amd64", "arm64")
@@ -204,7 +204,7 @@ def verify(directory: Path, release_tag: str, revision: str, architectures: tupl
         else:
             archive_details = inspect_docker_archive(archive, record["image_reference"], config_digest, expected_version, revision, architecture)
         executable_sha256 = archive_details["executable_sha256"]
-        if identity.get("archive") != archive_details:
+        if not archive_identity_matches(identity.get("archive"), archive_details):
             raise ValueError(f"{architecture} saved archive does not match its independent typed image identity evidence")
         if identity.get("rootfs_diff_ids") != identity.get("archive", {}).get("layer_diff_ids"):
             raise ValueError(f"{architecture} Docker RootFS DiffIDs do not match saved archive layers")
