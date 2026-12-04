@@ -293,7 +293,6 @@ jobs:
           git show 5862f5a61ca865170a2fca8566a32d114ba90e97:scripts/container_image_identity.py > "$legacy"
 
           for arch in amd64 arm64; do
-            ref="cloudattack:qualified-$arch"
             directory="$RUNNER_TEMP/retained-container-artifacts/$arch"
             docker load --input "$directory/cloudattack-image-$arch.tar"
             python3 -B - "$arch" "$directory" "$legacy" <<'PY'
