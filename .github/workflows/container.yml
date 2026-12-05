@@ -433,6 +433,13 @@ jobs:
             python scripts/container_image_identity.py verify-loaded --directory container-images --architecture "$arch"
           done
 
+      - name: Record qualified AMD64 config digest
+        id: amd64-identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -c 'import json; print("config=" + json.load(open("container-images/container-identity-amd64.json", encoding="utf-8"))["config_digest"])' >> "$GITHUB_OUTPUT"
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -452,6 +459,7 @@ jobs:
       - name: Confirm all registry destinations are authenticated and absent
         env:
           GH_TOKEN: ${{ github.token }}
+          GHCR_INVENTORY_TOKEN: ${{ secrets.GHCR_INVENTORY_TOKEN }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release-tag }}
@@ -461,6 +469,58 @@ jobs:
             --release-tag "$RELEASE_TAG" \
             --tag-set all \
             --output "$RUNNER_TEMP/registry-preflight-initial.json"
+
+      - name: Recheck first GHCR destination immediately before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_INVENTORY_TOKEN: ${{ secrets.GHCR_INVENTORY_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          python scripts/registry_preflight.py \
+            --release-tag "$RELEASE_TAG" \
+            --tag-set platform \
+            --architecture amd64 \
+            --output "$RUNNER_TEMP/registry-preflight-amd64-before-write.json"
+
+      - name: Publish the first qualified GHCR platform image
+        id: ghcr-amd64
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          ghcr_ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community"
+          reference="$ghcr_ref:$RELEASE_TAG-amd64"
+          docker tag cloudattack:qualified-amd64 "$reference"
+          if ! output="$(docker push "$reference" 2>&1)"; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          digest="$(printf '%s\n' "$output" | tr -d '\r' | sed -nE 's/^([^[:space:]]+: )?digest: (sha256:[0-9a-f]{64})( size: [0-9]+)?$/\2/p')"
+          if [[ "$(printf '%s\n' "$digest" | sed '/^$/d' | wc -l | tr -d ' ')" != 1 ]]; then
+            echo "docker push did not return exactly one AMD64 manifest digest" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify first GHCR package association and qualified image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_INVENTORY_TOKEN: ${{ secrets.GHCR_INVENTORY_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          GHCR_MANIFEST_DIGEST: ${{ steps.ghcr-amd64.outputs.digest }}
+          EXPECTED_CONFIG_DIGEST: ${{ steps.amd64-identity.outputs.config }}
+        run: |
+          set -euo pipefail
+          python scripts/registry_preflight.py \
+            --release-tag "$RELEASE_TAG" --tag-set platform --architecture amd64 \
+            --registry ghcr --require-existing \
+            --expected-config-digest "$EXPECTED_CONFIG_DIGEST" \
+            --expected-manifest-digest "$GHCR_MANIFEST_DIGEST"
 
       - name: Publish the same qualified images and assemble multi-platform references
         id: image
@@ -474,20 +534,46 @@ jobs:
           set -euo pipefail
           ghcr_ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community"
           dockerhub_ref="docker.io/${DOCKERHUB_USERNAME}/cloudattack-community"
+          push_and_read_digest() {
+            local reference="$1" output digests
+            if ! output="$(docker push "$reference" 2>&1)"; then
+              printf '%s\n' "$output"
+              return 1
+            fi
+            digests="$(printf '%s\n' "$output" | tr -d '\r' | sed -nE 's/^([^[:space:]]+: )?digest: (sha256:[0-9a-f]{64})( size: [0-9]+)?$/\2/p')"
+            if [[ "$(printf '%s\n' "$digests" | sed '/^$/d' | wc -l | tr -d ' ')" != 1 ]]; then
+              printf 'docker push did not return exactly one manifest digest for %s\n' "$reference" >&2
+              return 1
+            fi
+            printf '%s\n' "$digests"
+          }
           for arch in amd64 arm64; do
-            python scripts/registry_preflight.py \
-              --release-tag "$RELEASE_TAG" \
-              --tag-set platform \
-              --architecture "$arch"
-            docker tag "cloudattack:qualified-$arch" "$ghcr_ref:$RELEASE_TAG-$arch"
-            docker tag "cloudattack:qualified-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"
-            docker push "$ghcr_ref:$RELEASE_TAG-$arch"
-            docker push "$dockerhub_ref:$RELEASE_TAG-$arch"
             expected_config="$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["config_digest"])' "container-images/container-identity-$arch.json")"
-            for ref in "$ghcr_ref:$RELEASE_TAG-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"; do
-              remote_config="$(docker buildx imagetools inspect --raw "$ref" | python -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"])')"
-              test "$remote_config" = "$expected_config"
-            done
+            if [[ "$arch" == arm64 ]]; then
+              python scripts/registry_preflight.py \
+                --release-tag "$RELEASE_TAG" \
+                --tag-set platform \
+                --architecture "$arch"
+              docker tag "cloudattack:qualified-$arch" "$ghcr_ref:$RELEASE_TAG-$arch"
+              ghcr_digest="$(push_and_read_digest "$ghcr_ref:$RELEASE_TAG-$arch")"
+              python scripts/registry_preflight.py \
+                --release-tag "$RELEASE_TAG" --tag-set platform --architecture "$arch" \
+                --registry ghcr --require-existing \
+                --expected-config-digest "$expected_config" \
+                --expected-manifest-digest "$ghcr_digest"
+            else
+              ghcr_digest="${{ steps.ghcr-amd64.outputs.digest }}"
+            fi
+            python scripts/registry_preflight.py \
+              --release-tag "$RELEASE_TAG" --tag-set platform --architecture "$arch" \
+              --registry dockerhub
+            docker tag "cloudattack:qualified-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"
+            dockerhub_digest="$(push_and_read_digest "$dockerhub_ref:$RELEASE_TAG-$arch")"
+            python scripts/registry_preflight.py \
+              --release-tag "$RELEASE_TAG" --tag-set platform --architecture "$arch" \
+              --registry dockerhub --require-existing \
+              --expected-config-digest "$expected_config" \
+              --expected-manifest-digest "$dockerhub_digest"
           done
           python scripts/registry_preflight.py \
             --release-tag "$RELEASE_TAG" \

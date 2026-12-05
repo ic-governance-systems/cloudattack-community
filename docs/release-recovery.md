@@ -197,18 +197,63 @@ repeated immediately before each architecture-tag write and before index
 creation. The six initial destinations are checked before the first registry
 write.
 
-GHCR first-package publication is permitted only when the GitHub repository
-identity is verified, the authenticated organization package inventory
-completes without finding the package, the registry responds with the typed
-`NAME_UNKNOWN` error, and the workflow has its existing `packages: write`
-permission. If those checks cannot establish absence, the result is `UNKNOWN`.
-Docker Hub verifies the exact namespace and repository through its
-authenticated Hub API, then follows the registry's validated Bearer challenge
-at `registry-1.docker.io` and `auth.docker.io` to query manifests. An empty
-existing repository is supported only when authenticated `tags/list` confirms
-repository access. Both registry implementations negotiate OCI manifests and
-indexes and Docker schema 2 manifests and lists. A missing or inaccessible
-repository is `UNKNOWN`; the preflight does not create repositories.
+GHCR account discovery is selected from the verified source repository owner
+type. This project is pinned to the personal GitHub user
+`ic-governance-systems` (owner ID `291577855`), so inventory uses the
+authenticated-user `/user/packages?package_type=container` endpoint, not an
+organization endpoint. During a protected first-package publication, an
+optional `GHCR_INVENTORY_TOKEN` classic PAT with `read:packages` is used only
+for `/user`, the complete paginated personal package inventory, and owner
+identity verification. The workflow's repository-scoped `GITHUB_TOKEN` remains
+the only credential used for GHCR registry authentication and writes. If the
+inventory token is absent, invalid, incomplete, belongs to another account, or
+does not establish the exact package state, first publication remains
+`UNKNOWN` and blocks. A verified empty owner inventory must agree with typed
+GHCR `NAME_UNKNOWN`; contradictory evidence blocks.
+
+Add the temporary classic PAT only as the `GHCR_INVENTORY_TOKEN` secret in the
+existing protected `community-release` environment. Grant `read:packages` only;
+do not grant write or delete scopes. The workflow maps it into only the initial
+all-destination preflight, the immediate AMD64 recheck, and the post-first-push
+read-only package-association check. It is absent from image builds, Docker
+login, push, signing, attestation, and qualification steps. After the first
+GHCR AMD64 write, a read-only check uses the inventory token only for package
+owner and source-repository association verification; the same check uses
+`GITHUB_TOKEN` alone for registry access and verifies the exact qualified
+config digest and that the pushed manifest digest matches both the registry
+response body and `Docker-Content-Digest`.
+Subsequent architecture and index checks use `GITHUB_TOKEN` and the existing
+Docker Hub credential without requiring owner inventory access. If the package
+exists but `GITHUB_TOKEN` cannot access it, publication stops.
+
+The owner creates and configures this temporary credential outside the
+repository; the implementation never creates or regenerates it. Once the
+first GHCR package has been created and the owner confirms normal
+`GITHUB_TOKEN` access, remove the secret from the `community-release`
+environment and revoke the PAT in GitHub account settings. Do not include its
+value in rehearsal output or evidence. Owner-local read-only rehearsals can
+reuse the existing authenticated owner `GH_TOKEN` for inventory while keeping
+Docker Hub credentials in their existing environment variables.
+
+Docker Hub authenticates the management API separately from the registry
+Bearer exchange. It verifies the exact repository, public visibility, read and
+write permissions, and that enabled immutable-tag rules cover every requested
+version reference. It fully paginates the management tag inventory and
+reconciles it with the authenticated Distribution API tag listing and each
+target manifest. A verified existing repository with an empty complete
+management inventory may be classified `VERIFIED_EMPTY_REPOSITORY` when the
+Distribution API returns an empty tag list or typed `NAME_UNKNOWN`; that error
+alone is never proof of absence. Conflicting inventories, missing permissions,
+unverified immutability, and incomplete pagination remain `UNKNOWN`. The
+preflight never creates repositories and read-only permission checks do not
+prove that a later registry write will succeed.
+
+The common result classifications are `EXISTING_REPOSITORY`,
+`VERIFIED_EMPTY_REPOSITORY`, `VERIFIED_ABSENT_PACKAGE`, and `UNKNOWN`; target
+tag decisions remain `EXISTS`, `CONFIRMED_ABSENT`, or `UNKNOWN`. Both registry
+implementations negotiate OCI manifests and indexes and Docker schema 2
+manifests and lists. A missing, inaccessible, or ambiguously identified
+repository blocks publication.
 
 Preflight is a read-only observation, not an atomic create-if-absent operation.
 A tag can be assigned after the check and before a push, and a registry may
@@ -217,9 +262,10 @@ publication; if those controls cannot prevent reassignment, stop. The workflow
 rechecks immediately before writes, but that narrows rather than eliminates the
 race. Any observed existing or conflicting partial publication blocks the
 workflow. The `scripts/registry_preflight.py` command is also usable for an
-authenticated read-only availability rehearsal; it prints only registry, tag
-and state, never credential or token material. The local rehearsal does not test
-registry write permission and is not proof of an atomic create-if-absent.
+authenticated read-only availability rehearsal; it prints sanitized registry,
+tag, decision, and stable failure-reason fields, never credential material or
+raw response bodies. The local rehearsal does not test registry write
+permission and is not proof of an atomic create-if-absent.
 
 ## Major Action alias
 
