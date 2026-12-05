@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import socket
 import ssl
 import urllib.error
 import unittest
@@ -37,7 +38,7 @@ class QueueHTTP:
         self.calls: list[tuple[str, str, dict[str, str]]] = []
 
     def request(self, url: str, *, allowed_host: str, method: str = "GET", data=None,
-                headers=None, basic_auth=None) -> Response:
+                headers=None, basic_auth=None, **diagnostic_context) -> Response:
         self.calls.append((method, url, headers or {}))
         if not self.responses:
             raise AssertionError(f"unexpected request to {url}")
@@ -84,20 +85,20 @@ class RegistryPreflightTests(unittest.TestCase):
         ):
             http = QueueHTTP(response(200, {"schemaVersion": 2, "mediaType": media_type}, media_type))
             state = RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2")
-            self.assertEqual(state, EXISTS)
+            self.assertEqual(state[0], EXISTS)
 
     def test_ghcr_only_typed_manifest_unknown_is_absent(self):
         http = QueueHTTP(response(404, {"errors": [{"code": "MANIFEST_UNKNOWN", "message": "missing"}]}))
         state = RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2")
-        self.assertEqual(state, ABSENT)
+        self.assertEqual(state[0], ABSENT)
 
     def test_ghcr_name_unknown_only_absent_for_proven_first_package_context(self):
         http = QueueHTTP(response(404, {"errors": [{"code": "NAME_UNKNOWN"}]}))
         state = RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", False, False, "v1.1.2")
-        self.assertEqual(state, ABSENT)
+        self.assertEqual(state[0], ABSENT)
         http = QueueHTTP(response(404, {"errors": [{"code": "NAME_UNKNOWN"}]}))
         state = RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", True, False, "v1.1.2")
-        self.assertEqual(state, UNKNOWN)
+        self.assertEqual(state[0], UNKNOWN)
 
     def test_first_ghcr_package_and_existing_package_context(self):
         challenge = {"WWW-Authenticate": 'Bearer realm="https://ghcr.io/token",service="ghcr.io"'}
@@ -112,7 +113,7 @@ class RegistryPreflightTests(unittest.TestCase):
             "gh-token", "ic-governance-systems", "ic-governance-systems/cloudattack-community", "1262211584"
         )
         self.assertEqual(state[2:], (False, False))
-        self.assertEqual(RegistryPreflight()._ghcr_probe(*state, "v1.1.2"), ABSENT)
+        self.assertEqual(RegistryPreflight()._ghcr_probe(*state, "v1.1.2")[0], ABSENT)
 
         existing_package = QueueHTTP(
             response(200, {"id": 1262211584, "full_name": "ic-governance-systems/cloudattack-community"}),
@@ -156,10 +157,25 @@ class RegistryPreflightTests(unittest.TestCase):
             )
 
     def test_ghcr_http_errors_and_unexpected_responses_are_unknown(self):
-        for status in (401, 403, 429, 500, 502, 503, 504, 302):
+        expected_reasons = {
+            401: "AUTHENTICATION_FAILED",
+            403: "TOKEN_SCOPE_INSUFFICIENT",
+            429: "RATE_LIMITED",
+            500: "REGISTRY_SERVER_ERROR",
+            502: "REGISTRY_SERVER_ERROR",
+            503: "REGISTRY_SERVER_ERROR",
+            504: "REGISTRY_SERVER_ERROR",
+            302: "UNEXPECTED_REDIRECT",
+        }
+        for status, reason in expected_reasons.items():
             http = QueueHTTP(response(status, {"errors": [{"code": "DENIED"}]}))
-            state = RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2")
-            self.assertEqual(state, UNKNOWN, status)
+            with self.subTest(status=status), self.assertRaises(PreflightError) as raised:
+                RegistryPreflight(http)._ghcr_probe("token", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2")
+            diagnostic = raised.exception.diagnostic
+            self.assertEqual(diagnostic["reason_code"], reason)
+            self.assertEqual(diagnostic["http_status"], status)
+            self.assertEqual(diagnostic["provider"], "ghcr")
+            self.assertEqual(diagnostic["failed_operation"], "manifest_query")
         for body, content_type in (
             ({"errors": [{"code": "DENIED"}]}, "application/json"),
             ({"errors": [{"code": "MANIFEST_UNKNOWN"}, {"code": "NAME_UNKNOWN"}]}, "application/json"),
@@ -180,7 +196,7 @@ class RegistryPreflightTests(unittest.TestCase):
     def test_dockerhub_empty_existing_repository_allows_structured_absence(self):
         http = QueueHTTP(response(404, {"errors": [{"code": "MANIFEST_UNKNOWN"}]}))
         state = RegistryPreflight(http)._dockerhub_probe("token", "v1.1.2-arm64")
-        self.assertEqual(state, ABSENT)
+        self.assertEqual(state[0], ABSENT)
 
     def test_dockerhub_existing_tag_and_ambiguous_absence(self):
         for media_type in (
@@ -191,7 +207,7 @@ class RegistryPreflightTests(unittest.TestCase):
         ):
             http = QueueHTTP(response(200, {"schemaVersion": 2, "mediaType": media_type}, media_type))
             state = RegistryPreflight(http)._dockerhub_probe("token", "v1.1.2-amd64")
-            self.assertEqual(state, EXISTS)
+            self.assertEqual(state[0], EXISTS)
         mismatch = QueueHTTP(response(
             200,
             {"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json"},
@@ -208,7 +224,10 @@ class RegistryPreflightTests(unittest.TestCase):
             (302, {"errors": [{"code": "UNKNOWN"}]}),
         ):
             http = QueueHTTP(response(status, body))
-            state = RegistryPreflight(http)._dockerhub_probe("token", "v1.1.2")
+            try:
+                state = RegistryPreflight(http)._dockerhub_probe("token", "v1.1.2")[0]
+            except PreflightError:
+                state = UNKNOWN
             self.assertEqual(state, UNKNOWN, (status, body))
 
     def test_http_client_rejects_redirect_targets_and_transport_failures(self):
@@ -223,23 +242,110 @@ class RegistryPreflightTests(unittest.TestCase):
 
         redirect = Redirect()
         client = HTTPClient(opener=redirect)
-        self.assertEqual(client.request("https://hub.docker.com/v2/auth/token", allowed_host="hub.docker.com").status, 302)
+        with self.assertRaises(PreflightError) as redirect_error:
+            client.request("https://hub.docker.com/v2/auth/token", allowed_host="hub.docker.com",
+                           provider="dockerhub", operation="hub_management_token_exchange")
+        self.assertEqual(redirect_error.exception.diagnostic["reason_code"], "UNEXPECTED_REDIRECT")
         self.assertEqual(redirect.calls, ["https://hub.docker.com/v2/auth/token"])
         with self.assertRaises(PreflightError):
             client.request("https://attacker.invalid/token", allowed_host="hub.docker.com")
 
-        for error in (
-            urllib.error.URLError("secret-bearing DNS detail"),
-            TimeoutError("secret-bearing timeout detail"),
-            ssl.SSLCertVerificationError("secret-bearing certificate detail"),
+        for error, expected_reason in (
+            (urllib.error.URLError(socket.gaierror("secret-bearing DNS detail")), "DNS_RESOLUTION_FAILED"),
+            (urllib.error.URLError("secret-bearing network detail"), "NETWORK_ERROR"),
+            (TimeoutError("secret-bearing timeout detail"), "NETWORK_TIMEOUT"),
+            (ssl.SSLCertVerificationError("secret-bearing certificate detail"), "TLS_VERIFICATION_FAILED"),
         ):
             class Failed:
                 def open(self, request, timeout):
                     raise error
 
             with self.subTest(error=type(error).__name__), self.assertRaises(PreflightError) as raised:
-                HTTPClient(opener=Failed()).request("https://ghcr.io/v2/", allowed_host="ghcr.io")
+                HTTPClient(opener=Failed()).request("https://ghcr.io/v2/", allowed_host="ghcr.io",
+                                                    provider="ghcr", operation="registry_auth_challenge")
             self.assertNotIn("secret-bearing", str(raised.exception))
+            self.assertNotIn("secret-bearing", json.dumps(raised.exception.diagnostic))
+            self.assertEqual(raised.exception.diagnostic["reason_code"], expected_reason)
+
+    def test_unknown_diagnostics_classify_http_auth_and_redact_response_text(self):
+        secret = "PAT-do-not-leak"
+        http = QueueHTTP(response(403, {"errors": [{"code": "DENIED", "message": secret}]}))
+        with self.assertRaises(PreflightError) as raised:
+            RegistryPreflight(http)._ghcr_probe(
+                "bearer", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2"
+            )
+        diagnostic = raised.exception.diagnostic
+        self.assertEqual(diagnostic["provider"], "ghcr")
+        self.assertEqual(diagnostic["failed_operation"], "manifest_query")
+        self.assertEqual(diagnostic["reason_code"], "TOKEN_SCOPE_INSUFFICIENT")
+        self.assertEqual(diagnostic["http_status"], 403)
+        self.assertEqual(diagnostic["registry_error_code"], "DENIED")
+        self.assertEqual(diagnostic["authentication_stage"], "manifest_query")
+        self.assertEqual(diagnostic["repository_identity_verification"], "VERIFIED_REGISTRY_REPOSITORY")
+        self.assertEqual(diagnostic["manifest_verification_result"], "FAILED")
+        self.assertNotIn(secret, json.dumps(diagnostic))
+        self.assertNotIn("message", json.dumps(diagnostic))
+
+        unsafe_code = "PATSHOULDNEVERBEANERRORCODE"
+        unknown = QueueHTTP(response(404, {"errors": [{"code": unsafe_code}]}))
+        with self.assertRaises(PreflightError) as unknown_error:
+            RegistryPreflight(unknown)._ghcr_probe(
+                "bearer", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2"
+            )
+        self.assertIsNone(unknown_error.exception.diagnostic["registry_error_code"])
+        self.assertNotIn(unsafe_code, json.dumps(unknown_error.exception.diagnostic))
+
+    def test_concealed_auth_error_is_not_reported_as_confirmed_absence(self):
+        for provider, probe in (
+            ("ghcr", lambda http: RegistryPreflight(http)._ghcr_probe(
+                "bearer", "ic-governance-systems/cloudattack-community", True, True, "v1.1.2")),
+            ("dockerhub", lambda http: RegistryPreflight(http)._dockerhub_probe("bearer", "v1.1.2")),
+        ):
+            http = QueueHTTP(response(404, {"errors": [{"code": "DENIED"}]}))
+            with self.subTest(provider=provider), self.assertRaises(PreflightError) as raised:
+                probe(http)
+            self.assertEqual(raised.exception.diagnostic["reason_code"], "AUTHORIZATION_FAILED")
+            self.assertEqual(raised.exception.diagnostic["http_status"], 404)
+
+    def test_dockerhub_management_and_registry_auth_failures_are_distinct(self):
+        hub = QueueHTTP(response(401, {"detail": "private"}))
+        with self.assertRaises(PreflightError) as hub_error:
+            RegistryPreflight(hub)._dockerhub_context("owner", "password")
+        self.assertEqual(hub_error.exception.diagnostic["reason_code"], "AUTHENTICATION_FAILED")
+        self.assertEqual(hub_error.exception.diagnostic["authentication_stage"], "hub_management_api")
+
+        challenge = {"WWW-Authenticate": 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io"'}
+        registry = QueueHTTP(
+            response(200, {"access_token": "ephemeral"}),
+            response(200, {"namespace": "chad38", "name": "cloudattack-community"}),
+            response(401, {}, headers=challenge),
+            response(403, {"errors": [{"code": "DENIED"}]}),
+        )
+        with self.assertRaises(PreflightError) as registry_error:
+            RegistryPreflight(registry)._dockerhub_context("owner", "password")
+        self.assertEqual(registry_error.exception.diagnostic["reason_code"], "TOKEN_SCOPE_INSUFFICIENT")
+        self.assertEqual(registry_error.exception.diagnostic["authentication_stage"], "registry_token_exchange")
+        self.assertEqual(registry_error.exception.diagnostic["registry_error_code"], "DENIED")
+
+    def test_all_unknown_results_have_actionable_sanitized_diagnostics(self):
+        result = RegistryPreflight().preflight(
+            tag="v1.1.2", tag_set="all", architecture=None,
+            repository="ic-governance-systems/cloudattack-community", repository_id="1262211584",
+            actor="", github_token="", dockerhub_username="", dockerhub_token="",
+        )
+        self.assertEqual(len(result), 6)
+        required = {
+            "provider", "failed_operation", "reason_code", "http_status", "registry_error_code",
+            "authentication_stage", "repository_identity_verification", "manifest_verification_result",
+        }
+        for item in result:
+            self.assertEqual(item["state"], UNKNOWN)
+            self.assertTrue(required.issubset(item["diagnostic"]))
+            self.assertEqual(item["diagnostic"]["provider"], "ghcr" if item["registry"].startswith("ghcr.io/") else "dockerhub")
+            self.assertTrue(item["diagnostic"]["reason_code"])
+            encoded = json.dumps(item["diagnostic"]).lower()
+            self.assertNotIn("pat-do-not-leak", encoded)
+            self.assertNotIn("bearer-secret", encoded)
 
     def test_bad_repository_and_provider_context_fail_closed(self):
         http = QueueHTTP(response(404, {"detail": "not found"}))
@@ -273,10 +379,10 @@ class RegistryPreflightTests(unittest.TestCase):
                 return "hub-token"
 
             def _ghcr_probe(self, *args):
-                return ABSENT
+                return ABSENT, {"provider": "ghcr", "reason_code": "MANIFEST_ABSENT"}
 
             def _dockerhub_probe(self, *args):
-                return UNKNOWN
+                return UNKNOWN, {"provider": "dockerhub", "reason_code": "AUTHENTICATION_FAILED"}
 
         result = Decisions().preflight(
             tag="v1.1.2", tag_set="all", architecture=None,
@@ -312,7 +418,7 @@ class RegistryPreflightTests(unittest.TestCase):
 
             def _dockerhub_probe(self, token, tag):
                 self.checked_hub.append(tag)
-                return ABSENT
+                return ABSENT, {"provider": "dockerhub", "reason_code": "MANIFEST_ABSENT"}
 
         checker = Decisions()
         result = checker.preflight(
@@ -323,6 +429,7 @@ class RegistryPreflightTests(unittest.TestCase):
         self.assertEqual(len(checker.checked_hub), 3)
         self.assertEqual([item["state"] for item in result[:3]], [UNKNOWN] * 3)
         self.assertEqual([item["state"] for item in result[3:]], [ABSENT] * 3)
+        self.assertEqual([item["diagnostic"]["provider"] for item in result[:3]], ["ghcr"] * 3)
 
     def test_preflight_context_rejects_wrong_github_identity(self):
         with self.assertRaises(PreflightError):
