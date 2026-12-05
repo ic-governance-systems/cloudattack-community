@@ -185,6 +185,42 @@ Matching existing platform images and indexes may be reused only after this veri
 
 The offline plan is not an authorization token and does not itself provide an approval gate. Even after the plan is conflict-free and registry immutability is established, perform writes only through a reviewed recovery path protected by the configured `community-release` environment. That path must push only the retained qualified image for an exactly confirmed missing platform tag, re-read and verify the pushed platform digest, and create a missing multi-platform index only after both platform manifests in that registry have been verified. It must stop for any existing mismatching/incomplete index, race, tag reassignment, or unknown state; never force or overwrite. Until such a protected path is implemented and qualified, do not perform registry writes manually.
 
+## Registry publication preflight
+
+Before any image push, `container.yml` checks the AMD64, ARM64 and
+multi-platform version tags at both GHCR and Docker Hub through authenticated,
+HTTPS-only APIs. A confirmed existing manifest blocks publication. Only a
+provider-specific, authenticated absence response permits continuation; an
+authentication, authorization, rate-limit, network, TLS, redirect, server or
+response-validation error is `UNKNOWN` and blocks the job. The same check is
+repeated immediately before each architecture-tag write and before index
+creation. The six initial destinations are checked before the first registry
+write.
+
+GHCR first-package publication is permitted only when the GitHub repository
+identity is verified, the authenticated organization package inventory
+completes without finding the package, the registry responds with the typed
+`NAME_UNKNOWN` error, and the workflow has its existing `packages: write`
+permission. If those checks cannot establish absence, the result is `UNKNOWN`.
+Docker Hub verifies the exact namespace and repository through its
+authenticated Hub API, then follows the registry's validated Bearer challenge
+at `registry-1.docker.io` and `auth.docker.io` to query manifests. An empty
+existing repository is supported only when authenticated `tags/list` confirms
+repository access. Both registry implementations negotiate OCI manifests and
+indexes and Docker schema 2 manifests and lists. A missing or inaccessible
+repository is `UNKNOWN`; the preflight does not create repositories.
+
+Preflight is a read-only observation, not an atomic create-if-absent operation.
+A tag can be assigned after the check and before a push, and a registry may
+accept a later push to that tag. Verify provider immutable-tag controls before
+publication; if those controls cannot prevent reassignment, stop. The workflow
+rechecks immediately before writes, but that narrows rather than eliminates the
+race. Any observed existing or conflicting partial publication blocks the
+workflow. The `scripts/registry_preflight.py` command is also usable for an
+authenticated read-only availability rehearsal; it prints only registry, tag
+and state, never credential or token material. The local rehearsal does not test
+registry write permission and is not proof of an atomic create-if-absent.
+
 ## Major Action alias
 
 The release workflow input `update-major-alias` defaults to `false`. Stable publication does not move `v1` automatically. After a stable GitHub Release is already published, an owner can dispatch `release.yml` from the exact stable tag with `publish=false` and `update-major-alias=true`. This alias-only mode skips builds, qualification and release publication, requires the existing `community-release` environment, verifies the remote tag and published non-prerelease release, then moves only the major alias to the exact stable commit and uploads an alias-update evidence artifact. If release verification or alias evidence fails, investigate the public ref before retrying.
