@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,8 @@ from typing import Any
 
 REPOSITORY = "ic-governance-systems/cloudattack-community"
 REPOSITORY_ID = "1262211584"
+GITHUB_OWNER = "ic-governance-systems"
+GITHUB_OWNER_ID = "291577855"
 DOCKERHUB_NAMESPACE = "chad38"
 DOCKERHUB_REPOSITORY = "cloudattack-community"
 DOCKERHUB_IMAGE = f"{DOCKERHUB_NAMESPACE}/{DOCKERHUB_REPOSITORY}"
@@ -38,6 +41,10 @@ MANIFEST_TYPES = (
     "application/vnd.docker.distribution.manifest.list.v2+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 )
+IMAGE_MANIFEST_TYPES = {
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+}
 REGISTRY_ERROR_CODES = {
     "BLOB_UNKNOWN", "BLOB_UPLOAD_INVALID", "BLOB_UPLOAD_UNKNOWN", "DIGEST_INVALID",
     "MANIFEST_BLOB_UNKNOWN", "MANIFEST_INVALID", "MANIFEST_UNKNOWN", "MANIFEST_UNVERIFIED",
@@ -47,6 +54,10 @@ REGISTRY_ERROR_CODES = {
 ABSENT = "CONFIRMED_ABSENT"
 EXISTS = "EXISTS"
 UNKNOWN = "UNKNOWN"
+EXISTING_REPOSITORY = "EXISTING_REPOSITORY"
+VERIFIED_EMPTY_REPOSITORY = "VERIFIED_EMPTY_REPOSITORY"
+VERIFIED_ABSENT_PACKAGE = "VERIFIED_ABSENT_PACKAGE"
+REPOSITORY_UNKNOWN = "UNKNOWN"
 
 
 class PreflightError(ValueError):
@@ -254,6 +265,42 @@ def _registry_error_code(response: Response) -> str | None:
         return code
 
 
+def _verify_published_manifest(response: Response, body: dict[str, Any], *, provider: str,
+                                expected_config_digest: str | None,
+                                expected_manifest_digest: str | None) -> dict[str, str]:
+    """Bind a visible post-push manifest to the push digest and qualified config."""
+    if expected_config_digest is None and expected_manifest_digest is None:
+        return {}
+    if not isinstance(expected_config_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_config_digest):
+        raise _failure("qualified image configuration digest is missing or invalid", provider=provider,
+                       operation="published_manifest_verification", reason_code="RESPONSE_SCHEMA_INVALID",
+                       http_status=response.status, auth_stage="manifest_query",
+                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="FAILED")
+    if body.get("mediaType") not in IMAGE_MANIFEST_TYPES:
+        raise _failure("published platform reference is not an image manifest", provider=provider,
+                       operation="published_manifest_verification", reason_code="MANIFEST_RESPONSE_UNEXPECTED",
+                       http_status=response.status, auth_stage="manifest_query",
+                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="FAILED")
+    config = body.get("config")
+    if not isinstance(config, dict) or config.get("digest") != expected_config_digest:
+        raise _failure("published image configuration does not match the qualified executable identity",
+                       provider=provider, operation="published_manifest_verification",
+                       reason_code="MANIFEST_RESPONSE_UNEXPECTED", http_status=response.status,
+                       auth_stage="manifest_query", repository_identity="VERIFIED_REGISTRY_REPOSITORY",
+                       manifest_result="FAILED")
+    header_digest = response.headers.get("Docker-Content-Digest")
+    body_digest = "sha256:" + hashlib.sha256(response.body).hexdigest()
+    if (not isinstance(header_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", header_digest)
+            or header_digest != body_digest
+            or (expected_manifest_digest is not None and header_digest != expected_manifest_digest)):
+        raise _failure("published manifest digest is missing or inconsistent with the response and push result",
+                       provider=provider, operation="published_manifest_verification",
+                       reason_code="MANIFEST_RESPONSE_UNEXPECTED", http_status=response.status,
+                       auth_stage="manifest_query", repository_identity="VERIFIED_REGISTRY_REPOSITORY",
+                       manifest_result="FAILED")
+    return {"manifest_digest": header_digest, "config_digest": expected_config_digest}
+
+
 def _http_failure(response: Response, *, provider: str, operation: str, auth_stage: str,
                   repository_identity: str = "NOT_ATTEMPTED", manifest_result: str = "NOT_ATTEMPTED",
                   token_exchange: bool = False, reason_code: str | None = None,
@@ -308,11 +355,36 @@ def _github_next(link: str | None, expected_path: str) -> str | None:
     return next_url
 
 
+def _hub_next(next_url: Any, *, expected_path: str) -> str | None:
+    """Validate Docker Hub pagination without following arbitrary URLs."""
+    if next_url is None:
+        return None
+    if not isinstance(next_url, str) or not next_url:
+        raise PreflightError("Docker Hub pagination URL is malformed")
+    parsed = urllib.parse.urlsplit(next_url)
+    if (parsed.scheme != "https" or parsed.hostname != "hub.docker.com"
+            or parsed.port not in (None, 443) or parsed.path != expected_path
+            or parsed.username or parsed.password or parsed.fragment):
+        raise PreflightError("Docker Hub pagination left the expected API path")
+    query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+    if set(query) - {"page", "page_size"} or any(len(values) != 1 for values in query.values()):
+        raise PreflightError("Docker Hub pagination parameters are unexpected")
+    if "page" not in query or "page_size" not in query:
+        raise PreflightError("Docker Hub pagination omitted page information")
+    try:
+        page, page_size = int(query["page"][0]), int(query["page_size"][0])
+    except ValueError:
+        raise PreflightError("Docker Hub pagination parameters are invalid") from None
+    if page < 1 or not 1 <= page_size <= 100:
+        raise PreflightError("Docker Hub pagination parameters are outside limits")
+    return next_url
+
+
 class RegistryPreflight:
     def __init__(self, http: HTTPClient | None = None):
         self.http = http or HTTPClient()
 
-    def _github_identity(self, token: str, repository: str, repository_id: str) -> bool:
+    def _github_identity(self, token: str, repository: str, repository_id: str) -> tuple[str, str, str]:
         if repository != REPOSITORY or repository_id != REPOSITORY_ID:
             raise _failure("GitHub repository identity does not match the approved CloudAttack repository",
                            provider="ghcr", operation="github_repository_identity",
@@ -331,14 +403,54 @@ class RegistryPreflight:
         repo_data = _json(response, "GitHub repository identity", provider="ghcr",
                           operation="github_repository_identity", auth_stage="github_api")
         full_name = repo_data.get("full_name") if isinstance(repo_data, dict) else None
-        if not isinstance(repo_data, dict) or str(repo_data.get("id")) != repository_id or not isinstance(full_name, str) or full_name.lower() != repository:
+        owner = repo_data.get("owner") if isinstance(repo_data, dict) else None
+        if (not isinstance(repo_data, dict) or str(repo_data.get("id")) != repository_id
+                or not isinstance(full_name, str) or full_name.lower() != repository
+                or not isinstance(owner, dict)
+                or str(owner.get("login", "")).lower() != GITHUB_OWNER
+                or str(owner.get("id")) != GITHUB_OWNER_ID
+                or owner.get("type") != "User"):
             raise _failure("GitHub repository identity response is inconsistent", provider="ghcr",
                            operation="github_repository_identity", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
                            http_status=response.status, auth_stage="github_api", repository_identity="FAILED")
-        return True
+        return owner["type"], owner["login"], str(owner["id"])
 
-    def _github_package_exists(self, token: str) -> bool:
-        path = "/orgs/ic-governance-systems/packages"
+    def _github_package_inventory(self, token: str, *, account_type: str,
+                                   credential_kind: str) -> str:
+        # GITHUB_TOKEN is scoped to the workflow repository. It is not the
+        # owner's authenticated-user credential and cannot prove that a
+        # personal namespace's package inventory is complete. Registry access
+        # may still prove an existing package; absence remains UNKNOWN.
+        if credential_kind == "actions_github_token":
+            return REPOSITORY_UNKNOWN
+        if account_type == "User":
+            identity = self.http.request("https://api.github.com/user", allowed_host="api.github.com", headers={
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                "Accept": "application/vnd.github+json",
+            }, provider="ghcr", operation="github_authenticated_user", auth_stage="github_api",
+                repository_identity="VERIFIED_SOURCE_REPOSITORY")
+            if identity.status != 200:
+                raise _http_failure(identity, provider="ghcr", operation="github_authenticated_user",
+                                    auth_stage="github_api", repository_identity="VERIFIED_SOURCE_REPOSITORY")
+            identity_data = _json(identity, "GitHub authenticated user", provider="ghcr",
+                                  operation="github_authenticated_user", auth_stage="github_api",
+                                  repository_identity="VERIFIED_SOURCE_REPOSITORY")
+            if (not isinstance(identity_data, dict)
+                    or str(identity_data.get("login", "")).lower() != GITHUB_OWNER
+                    or str(identity_data.get("id")) != GITHUB_OWNER_ID
+                    or identity_data.get("type") != "User"):
+                raise _failure("GitHub token principal does not match the personal package namespace",
+                               provider="ghcr", operation="github_authenticated_user",
+                               reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=identity.status,
+                               auth_stage="github_api", repository_identity="FAILED")
+            path = "/user/packages"
+        elif account_type == "Organization":
+            path = f"/orgs/{GITHUB_OWNER}/packages"
+        else:
+            raise _failure("GitHub package namespace type is unsupported", provider="ghcr",
+                           operation="github_package_inventory", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
+                           auth_stage="github_api", repository_identity="FAILED")
         url = f"https://api.github.com{path}?package_type=container&per_page=100"
         visited: set[str] = set()
         found = False
@@ -368,7 +480,10 @@ class RegistryPreflight:
             for item in items:
                 if item.get("package_type") == "container" and str(item.get("name", "")).lower() == "cloudattack-community":
                     owner = item.get("owner")
-                    if not isinstance(owner, dict) or str(owner.get("login", "")).lower() != "ic-governance-systems":
+                    if (not isinstance(owner, dict)
+                            or str(owner.get("login", "")).lower() != GITHUB_OWNER
+                            or str(owner.get("id")) != GITHUB_OWNER_ID
+                            or owner.get("type") != "User"):
                         raise _failure("GHCR package inventory returned an unexpected package owner",
                                        provider="ghcr", operation="github_package_inventory",
                                        reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=response.status,
@@ -382,10 +497,60 @@ class RegistryPreflight:
                                http_status=response.status, auth_stage="github_api",
                                repository_identity="VERIFIED_SOURCE_REPOSITORY") from None
             if url is None:
-                return found
+                if found:
+                    self._verify_github_package_repository(token, account_type=account_type)
+                    return EXISTING_REPOSITORY
+                # The user namespace endpoint inventories packages owned by
+                # that exact authenticated user. For organization endpoints,
+                # an empty list is only the set readable by this caller and
+                # therefore is not sufficient evidence of package absence.
+                return VERIFIED_ABSENT_PACKAGE if account_type == "User" else REPOSITORY_UNKNOWN
         raise _failure("GitHub package inventory exceeded the pagination limit", provider="ghcr",
                        operation="github_package_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
                        auth_stage="github_api", repository_identity="VERIFIED_SOURCE_REPOSITORY")
+
+    def _verify_github_package_repository(self, token: str, *, account_type: str) -> None:
+        if account_type == "User":
+            path = "/user/packages/container/cloudattack-community"
+        elif account_type == "Organization":
+            path = f"/orgs/{GITHUB_OWNER}/packages/container/cloudattack-community"
+        else:
+            raise _failure("GitHub package owner type is unsupported", provider="ghcr",
+                           operation="github_package_repository_association",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED", auth_stage="github_api",
+                           repository_identity="FAILED")
+        response = self.http.request(f"https://api.github.com{path}", allowed_host="api.github.com", headers={
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "Accept": "application/vnd.github+json",
+        }, provider="ghcr", operation="github_package_repository_association", auth_stage="github_api",
+            repository_identity="VERIFIED_SOURCE_REPOSITORY")
+        if response.status != 200:
+            raise _http_failure(response, provider="ghcr", operation="github_package_repository_association",
+                                auth_stage="github_api", repository_identity="VERIFIED_SOURCE_REPOSITORY")
+        package = _json(response, "GitHub package association", provider="ghcr",
+                        operation="github_package_repository_association", auth_stage="github_api",
+                        repository_identity="VERIFIED_SOURCE_REPOSITORY")
+        owner = package.get("owner") if isinstance(package, dict) else None
+        repository = package.get("repository") if isinstance(package, dict) else None
+        repository_owner = repository.get("owner") if isinstance(repository, dict) else None
+        if (not isinstance(package, dict) or package.get("package_type") != "container"
+                or str(package.get("name", "")).lower() != "cloudattack-community"
+                or not isinstance(owner, dict)
+                or str(owner.get("login", "")).lower() != GITHUB_OWNER
+                or str(owner.get("id")) != GITHUB_OWNER_ID
+                or owner.get("type") != account_type
+                or not isinstance(repository, dict)
+                or str(repository.get("id")) != REPOSITORY_ID
+                or str(repository.get("full_name", "")).lower() != REPOSITORY
+                or not isinstance(repository_owner, dict)
+                or str(repository_owner.get("login", "")).lower() != GITHUB_OWNER
+                or str(repository_owner.get("id")) != GITHUB_OWNER_ID
+                or repository_owner.get("type") != account_type):
+            raise _failure("GitHub container package is not verifiably associated with the approved source repository",
+                           provider="ghcr", operation="github_package_repository_association",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=response.status,
+                           auth_stage="github_api", repository_identity="FAILED")
 
     @staticmethod
     def _bearer_challenge(value: str | None, *, host: str, realm: str, service: str,
@@ -406,9 +571,19 @@ class RegistryPreflight:
     def _ghcr_error_code(response: Response) -> str | None:
         return _registry_error_code(response)
 
-    def _ghcr_context(self, token: str, actor: str, repository: str, repository_id: str) -> tuple[str, str, bool, bool]:
-        self._github_identity(token, repository, repository_id)
-        package_exists = self._github_package_exists(token)
+    def _ghcr_context(self, token: str, actor: str, repository: str, repository_id: str,
+                      *, credential_kind: str = "owner_user_token",
+                      inventory_token: str | None = None) -> tuple[str, str, str, bool]:
+        account_type, owner_login, _owner_id = self._github_identity(token, repository, repository_id)
+        inventory_credential = inventory_token
+        inventory_kind = "owner_user_token" if inventory_token else credential_kind
+        if not inventory_credential and credential_kind != "actions_github_token":
+            # For local owner rehearsals, reuse the authenticated owner token.
+            # Hosted GITHUB_TOKEN is never treated as an owner inventory token.
+            inventory_credential = token
+        package_class = (self._github_package_inventory(
+            inventory_credential, account_type=account_type, credential_kind=inventory_kind
+        ) if inventory_credential else REPOSITORY_UNKNOWN)
         challenge = self.http.request("https://ghcr.io/v2/", allowed_host="ghcr.io",
                                       provider="ghcr", operation="registry_auth_challenge",
                                       auth_stage="registry_challenge", repository_identity="VERIFIED_SOURCE_REPOSITORY")
@@ -421,9 +596,15 @@ class RegistryPreflight:
                                realm="https://ghcr.io/token", service="ghcr.io", provider="ghcr",
                                operation="registry_auth_challenge", http_status=challenge.status,
                                repository_identity="VERIFIED_SOURCE_REPOSITORY")
-        scope = f"repository:{repository.lower()}:pull,push"
+        # Preflight is strictly read-only. Uploads use the separate Docker
+        # login configured with the workflow's packages:write GITHUB_TOKEN.
+        scope = f"repository:{repository.lower()}:pull"
         token_url = "https://ghcr.io/token?" + urllib.parse.urlencode({"service": "ghcr.io", "scope": scope})
-        credential_request = self.http.request(token_url, allowed_host="ghcr.io", basic_auth=(actor, token),
+        # The owner inventory credential is read-only and is never used for
+        # GHCR registry authentication or publication. Registry access always
+        # uses the caller's normal credential (GITHUB_TOKEN in Actions).
+        token_actor = owner_login if credential_kind == "owner_user_token" else actor
+        credential_request = self.http.request(token_url, allowed_host="ghcr.io", basic_auth=(token_actor, token),
                                                provider="ghcr", operation="registry_token_exchange",
                                                auth_stage="registry_token_exchange", repository_identity="VERIFIED_SOURCE_REPOSITORY")
         if credential_request.status != 200:
@@ -455,14 +636,25 @@ class RegistryPreflight:
                                operation="registry_repository_access", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
                                http_status=tags_response.status, auth_stage="registry_repository_access",
                                repository_identity="FAILED")
-            return bearer, repository.lower(), package_exists, True
+            if package_class == VERIFIED_ABSENT_PACKAGE:
+                raise _failure("GitHub package inventory says absent but GHCR registry access says present",
+                               provider="ghcr", operation="registry_repository_access",
+                               reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=tags_response.status,
+                               auth_stage="registry_repository_access", repository_identity="FAILED")
+            return bearer, repository.lower(), EXISTING_REPOSITORY, True
         error_code = self._ghcr_error_code(tags_response) if tags_response.status == 404 else None
-        if tags_response.status == 404 and error_code == "NAME_UNKNOWN" and not package_exists:
-            # First package creation is safe only because the GitHub API
-            # inventory completed successfully, the repository ID is exact,
-            # the image path is that repository's slug, and this workflow's
-            # publish job has packages:write.
-            return bearer, repository.lower(), False, False
+        if tags_response.status == 404 and error_code == "NAME_UNKNOWN" and package_class == VERIFIED_ABSENT_PACKAGE:
+            # First publication is allowed only with an authenticated,
+            # exact personal-user package inventory and matching principal.
+            return bearer, repository.lower(), VERIFIED_ABSENT_PACKAGE, False
+        if (tags_response.status == 404 and error_code == "NAME_UNKNOWN"
+                and credential_kind == "actions_github_token"):
+            raise _failure("repository-scoped GITHUB_TOKEN cannot prove absence in the personal package namespace",
+                           provider="ghcr", operation="github_package_inventory",
+                           reason_code="TOKEN_SCOPE_INSUFFICIENT", http_status=tags_response.status,
+                           registry_error_code=error_code, auth_stage="github_api",
+                           repository_identity="VERIFIED_SOURCE_REPOSITORY",
+                           manifest_result="NOT_ATTEMPTED")
         reason = "TOKEN_SCOPE_INSUFFICIENT" if tags_response.status == 403 else (
             "REPOSITORY_IDENTITY_UNVERIFIED" if tags_response.status == 404 else _reason_for_status(
                 tags_response.status, auth_stage="registry_repository_access"))
@@ -471,16 +663,20 @@ class RegistryPreflight:
                             repository_identity="FAILED" if tags_response.status == 404 else "VERIFIED_SOURCE_REPOSITORY",
                             reason_code=reason, message="GHCR authenticated repository access was not established")
 
-    def _ghcr_probe(self, bearer: str, repository: str, package_exists: bool, repository_access: bool, tag: str) -> tuple[str, dict[str, Any]]:
-        if not repository_access and not package_exists:
-            return ABSENT, _diagnostic(provider="ghcr", operation=None,
+    def _ghcr_probe(self, bearer: str, repository: str, package_class: str, repository_access: bool, tag: str,
+                    *, expected_config_digest: str | None = None,
+                    expected_manifest_digest: str | None = None) -> tuple[str, dict[str, Any]]:
+        if not repository_access and package_class == VERIFIED_ABSENT_PACKAGE:
+            return ABSENT, {**_diagnostic(provider="ghcr", operation=None,
                                        reason_code="REPOSITORY_ABSENT_FIRST_PUBLICATION", http_status=404,
                                        registry_error_code="NAME_UNKNOWN", auth_stage="repository_access",
-                                       repository_identity="VERIFIED_SOURCE_REPOSITORY", manifest_result="NOT_QUERIED")
+                                       repository_identity="VERIFIED_SOURCE_REPOSITORY", manifest_result="NOT_QUERIED"),
+                            "repository_classification": VERIFIED_ABSENT_PACKAGE}
         if not repository_access:
-            return UNKNOWN, _diagnostic(provider="ghcr", operation="registry_repository_access",
+            return UNKNOWN, {**_diagnostic(provider="ghcr", operation="registry_repository_access",
                                         reason_code="REPOSITORY_IDENTITY_UNVERIFIED", auth_stage="repository_access",
-                                        repository_identity="FAILED")
+                                        repository_identity="FAILED"),
+                            "repository_classification": package_class}
         auth = {"Authorization": f"Bearer {bearer}", "Accept": ", ".join(MANIFEST_TYPES)}
         path = f"https://ghcr.io/v2/{repository}/manifests/{urllib.parse.quote(tag, safe='._-')}"
         response = self.http.request(path, allowed_host="ghcr.io", headers=auth,
@@ -506,18 +702,24 @@ class RegistryPreflight:
                                operation="manifest_query", reason_code="MANIFEST_RESPONSE_UNEXPECTED",
                                http_status=response.status, auth_stage="manifest_query",
                                repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="FAILED")
-            return EXISTS, _diagnostic(provider="ghcr", operation=None, reason_code="MANIFEST_EXISTS",
+            published_identity = _verify_published_manifest(
+                response, body, provider="ghcr", expected_config_digest=expected_config_digest,
+                expected_manifest_digest=expected_manifest_digest,
+            )
+            return EXISTS, {**_diagnostic(provider="ghcr", operation=None, reason_code="MANIFEST_EXISTS",
                                        http_status=response.status, auth_stage="manifest_query",
-                                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="VERIFIED_EXISTS")
+                                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="VERIFIED_EXISTS"),
+                            "repository_classification": EXISTING_REPOSITORY, **published_identity}
         if response.status != 404:
             raise _http_failure(response, provider="ghcr", operation="manifest_query", auth_stage="manifest_query",
                                 repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="FAILED")
         code = self._ghcr_error_code(response)
         if code == "MANIFEST_UNKNOWN" and repository_access:
-            return ABSENT, _diagnostic(provider="ghcr", operation=None, reason_code="MANIFEST_ABSENT",
+            return ABSENT, {**_diagnostic(provider="ghcr", operation=None, reason_code="MANIFEST_ABSENT",
                                        http_status=response.status, registry_error_code=code,
                                        auth_stage="manifest_query", repository_identity="VERIFIED_REGISTRY_REPOSITORY",
-                                       manifest_result="VERIFIED_ABSENT")
+                                       manifest_result="VERIFIED_ABSENT"),
+                            "repository_classification": EXISTING_REPOSITORY}
         if code == "NAME_UNKNOWN":
             reason = "REPOSITORY_IDENTITY_UNVERIFIED"
         elif code in {"DENIED", "UNAUTHORIZED"}:
@@ -529,7 +731,154 @@ class RegistryPreflight:
                             manifest_result="FAILED", reason_code=reason,
                             message="GHCR manifest absence could not be distinguished from repository/access failure")
 
-    def _dockerhub_context(self, username: str, password: str) -> tuple[str, str]:
+    def _dockerhub_tag_inventory(self, token: str) -> set[str]:
+        path = f"/v2/namespaces/{DOCKERHUB_NAMESPACE}/repositories/{DOCKERHUB_REPOSITORY}/tags"
+        url = f"https://hub.docker.com{path}?page=1&page_size=100"
+        visited: set[str] = set()
+        names: set[str] = set()
+        expected_count: int | None = None
+        expected_page = 1
+        for _ in range(MAX_GITHUB_PAGES):
+            if url in visited:
+                raise _failure("Docker Hub tag inventory pagination repeated a page", provider="dockerhub",
+                               operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                               auth_stage="hub_management_api", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            visited.add(url)
+            response = self.http.request(url, allowed_host="hub.docker.com", headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/json",
+            }, provider="dockerhub", operation="hub_tag_inventory", auth_stage="hub_management_api",
+                repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            if response.status != 200:
+                raise _http_failure(response, provider="dockerhub", operation="hub_tag_inventory",
+                                    auth_stage="hub_management_api",
+                                    repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            data = _json(response, "Docker Hub tag inventory", provider="dockerhub",
+                         operation="hub_tag_inventory", auth_stage="hub_management_api",
+                         repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            if (not isinstance(data, dict) or isinstance(data.get("count"), bool)
+                    or not isinstance(data.get("count"), int) or data["count"] < 0
+                    or not isinstance(data.get("results"), list)
+                    or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                           or not item["name"] for item in data["results"])):
+                raise _failure("Docker Hub tag inventory has an unexpected shape", provider="dockerhub",
+                               operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="hub_management_api",
+                               repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            if expected_count is None:
+                expected_count = data["count"]
+                if expected_count > MAX_GITHUB_PAGES * 100:
+                    raise _failure("Docker Hub tag inventory exceeded the pagination limit", provider="dockerhub",
+                                   operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                                   http_status=response.status, auth_stage="hub_management_api",
+                                   repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            elif data["count"] != expected_count:
+                raise _failure("Docker Hub tag inventory count changed during pagination", provider="dockerhub",
+                               operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="hub_management_api",
+                               repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            page_names = [item["name"] for item in data["results"]]
+            if len(set(page_names)) != len(page_names) or names.intersection(page_names):
+                raise _failure("Docker Hub tag inventory contains duplicate tags", provider="dockerhub",
+                               operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="hub_management_api",
+                               repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            names.update(page_names)
+            next_raw = data.get("next")
+            if next_raw is None:
+                if len(names) != expected_count:
+                    raise _failure("Docker Hub tag inventory is incomplete", provider="dockerhub",
+                                   operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                                   http_status=response.status, auth_stage="hub_management_api",
+                                   repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+                return names
+            try:
+                next_url = _hub_next(next_raw, expected_path=path)
+                parsed = urllib.parse.urlsplit(next_url or "")
+                query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+                page = int(query["page"][0])
+                if page != expected_page + 1 or int(query["page_size"][0]) != 100:
+                    raise PreflightError("Docker Hub tag inventory pagination is not sequential")
+            except (PreflightError, KeyError, ValueError):
+                raise _failure("Docker Hub tag inventory pagination was invalid", provider="dockerhub",
+                               operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="hub_management_api",
+                               repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY") from None
+            expected_page = page
+            url = next_url
+        raise _failure("Docker Hub tag inventory exceeded the pagination limit", provider="dockerhub",
+                       operation="hub_tag_inventory", reason_code="RESPONSE_SCHEMA_INVALID",
+                       auth_stage="hub_management_api", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+
+    def _dockerhub_registry_tags(self, token: str) -> set[str]:
+        path = f"/v2/{DOCKERHUB_IMAGE}/tags/list"
+        url = f"https://registry-1.docker.io{path}?n=100"
+        visited: set[str] = set()
+        names: set[str] = set()
+        for _ in range(MAX_GITHUB_PAGES):
+            if url in visited:
+                raise _failure("Docker Hub registry tag listing repeated a page", provider="dockerhub",
+                               operation="registry_repository_access", reason_code="RESPONSE_SCHEMA_INVALID",
+                               auth_stage="registry_repository_access", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            visited.add(url)
+            response = self.http.request(url, allowed_host="registry-1.docker.io", headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/json",
+            }, provider="dockerhub", operation="registry_repository_access",
+                auth_stage="registry_repository_access", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
+            if response.status != 200:
+                if response.status == 404 and _registry_error_code(response) == "NAME_UNKNOWN":
+                    return set()
+                reason = "TOKEN_SCOPE_INSUFFICIENT" if response.status in {401, 403} else None
+                raise _http_failure(response, provider="dockerhub", operation="registry_repository_access",
+                                    auth_stage="registry_repository_access",
+                                    repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY",
+                                    reason_code=reason,
+                                    message="Docker Hub registry tag listing could not be verified")
+            data = _json(response, "Docker Hub registry tag listing", provider="dockerhub",
+                         operation="registry_repository_access", auth_stage="registry_repository_access",
+                         repository_identity="VERIFIED_REGISTRY_REPOSITORY")
+            if (not isinstance(data, dict) or str(data.get("name", "")).lower() != DOCKERHUB_IMAGE
+                    or not isinstance(data.get("tags"), list)
+                    or any(not isinstance(name, str) or not name for name in data["tags"])):
+                raise _failure("Docker Hub registry tag listing has an inconsistent identity", provider="dockerhub",
+                               operation="registry_repository_access", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
+                               http_status=response.status, auth_stage="registry_repository_access",
+                               repository_identity="FAILED")
+            page_names = data["tags"]
+            if len(set(page_names)) != len(page_names) or names.intersection(page_names):
+                raise _failure("Docker Hub registry tag listing contains duplicate tags", provider="dockerhub",
+                               operation="registry_repository_access", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="registry_repository_access",
+                               repository_identity="FAILED")
+            names.update(page_names)
+            link = response.headers.get("Link")
+            if not link:
+                return names
+            match = re.fullmatch(r"\s*<([^>]+)>\s*;\s*rel=\"next\"\s*", link)
+            if not match:
+                raise _failure("Docker Hub registry tag pagination was unexpected", provider="dockerhub",
+                               operation="registry_repository_access", reason_code="RESPONSE_SCHEMA_INVALID",
+                               http_status=response.status, auth_stage="registry_repository_access",
+                               repository_identity="FAILED")
+            candidate = urllib.parse.urljoin(url, match.group(1))
+            parsed = urllib.parse.urlsplit(candidate)
+            expected_path = path
+            query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+            if (parsed.scheme != "https" or parsed.hostname != "registry-1.docker.io"
+                    or parsed.port not in (None, 443) or parsed.path != expected_path
+                    or parsed.username or parsed.password or parsed.fragment
+                    or set(query) - {"n", "last"} or query.get("n") != ["100"]
+                    or len(query.get("last", [])) > 1):
+                raise _failure("Docker Hub registry pagination left the expected endpoint", provider="dockerhub",
+                               operation="registry_repository_access", reason_code="UNEXPECTED_REDIRECT",
+                               http_status=response.status, auth_stage="registry_repository_access",
+                               repository_identity="FAILED")
+            url = candidate
+        raise _failure("Docker Hub registry tag listing exceeded the pagination limit", provider="dockerhub",
+                       operation="registry_repository_access", reason_code="RESPONSE_SCHEMA_INVALID",
+                       auth_stage="registry_repository_access", repository_identity="FAILED")
+
+    def _dockerhub_context(self, username: str, password: str,
+                           candidate_tags: list[str] | None = None) -> tuple[str, str, str, frozenset[str]]:
         body = json.dumps({"identifier": username, "secret": password}).encode("utf-8")
         response = self.http.request("https://hub.docker.com/v2/auth/token", allowed_host="hub.docker.com",
                                      method="POST", data=body,
@@ -565,6 +914,40 @@ class RegistryPreflight:
                            operation="hub_repository_identity", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
                            http_status=repo_response.status, auth_stage="hub_management_api",
                            repository_identity="FAILED")
+        permissions = repo_data.get("permissions")
+        immutable = repo_data.get("immutable_tags_settings")
+        rules = immutable.get("rules") if isinstance(immutable, dict) else None
+        targets = candidate_tags or ["v1.1.2-amd64", "v1.1.2-arm64", "v1.1.2"]
+        if (not isinstance(permissions, dict) or permissions.get("read") is not True
+                or permissions.get("write") is not True):
+            raise _failure("Docker Hub management API did not verify repository read and write permissions",
+                           provider="dockerhub", operation="hub_repository_identity",
+                           reason_code="AUTHORIZATION_FAILED", http_status=repo_response.status,
+                           auth_stage="hub_management_api", repository_identity="FAILED")
+        if repo_data.get("is_private") is not False:
+            raise _failure("Docker Hub repository visibility is not verified as public",
+                           provider="dockerhub", operation="hub_repository_identity",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=repo_response.status,
+                           auth_stage="hub_management_api", repository_identity="FAILED")
+        if not isinstance(immutable, dict) or immutable.get("enabled") is not True or not isinstance(rules, list) or not rules:
+            raise _failure("Docker Hub immutable version-tag policy could not be verified",
+                           provider="dockerhub", operation="hub_repository_identity",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=repo_response.status,
+                           auth_stage="hub_management_api", repository_identity="FAILED")
+        try:
+            if any(not isinstance(rule, str) or not rule or len(rule) > 256 for rule in rules):
+                raise ValueError
+            compiled_rules = [re.compile(rule) for rule in rules]
+        except re.error:
+            compiled_rules = []
+        except ValueError:
+            compiled_rules = []
+        if not compiled_rules or any(not any(rule.fullmatch(tag) for rule in compiled_rules) for tag in targets):
+            raise _failure("Docker Hub immutable rules do not cover every requested version tag",
+                           provider="dockerhub", operation="hub_repository_identity",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=repo_response.status,
+                           auth_stage="hub_management_api", repository_identity="FAILED")
+        management_tags = self._dockerhub_tag_inventory(token)
         registry_challenge = self.http.request("https://registry-1.docker.io/v2/", allowed_host="registry-1.docker.io",
                                                provider="dockerhub", operation="registry_auth_challenge",
                                                auth_stage="registry_challenge", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
@@ -597,28 +980,22 @@ class RegistryPreflight:
                            operation="registry_token_exchange", reason_code="TOKEN_EXCHANGE_FAILED",
                            http_status=token_response.status, auth_stage="registry_token_exchange",
                            repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
-        access_url = f"https://registry-1.docker.io/v2/{DOCKERHUB_IMAGE}/tags/list?n=1"
-        access_response = self.http.request(access_url, allowed_host="registry-1.docker.io",
-                                            headers={"Authorization": f"Bearer {registry_token}"},
-                                            provider="dockerhub", operation="registry_repository_access",
-                                            auth_stage="registry_repository_access", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY")
-        if access_response.status != 200:
-            reason = "TOKEN_SCOPE_INSUFFICIENT" if access_response.status in (401, 403) else (
-                "REPOSITORY_IDENTITY_UNVERIFIED" if access_response.status == 404 else None)
-            raise _http_failure(access_response, provider="dockerhub", operation="registry_repository_access",
-                                auth_stage="registry_repository_access", repository_identity="FAILED" if access_response.status == 404 else "VERIFIED_MANAGEMENT_API_REPOSITORY",
-                                reason_code=reason, message="Docker Hub registry repository access could not be verified")
-        access_data = _json(access_response, "Docker Hub registry repository access check", provider="dockerhub",
-                            operation="registry_repository_access", auth_stage="registry_repository_access",
-                            repository_identity="VERIFIED_REGISTRY_REPOSITORY")
-        if not isinstance(access_data, dict) or str(access_data.get("name", "")).lower() != DOCKERHUB_IMAGE or not isinstance(access_data.get("tags"), list):
-            raise _failure("Docker Hub registry access response has an inconsistent identity", provider="dockerhub",
-                           operation="registry_repository_access", reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
-                           http_status=access_response.status, auth_stage="registry_repository_access",
-                           repository_identity="FAILED")
-        return registry_token, DOCKERHUB_IMAGE
+        # The registry helper maps only its typed NAME_UNKNOWN response to an
+        # empty set. It is accepted only when this complete management
+        # inventory independently agrees that no tags exist.
+        registry_tags = self._dockerhub_registry_tags(registry_token)
+        if registry_tags != management_tags:
+            raise _failure("Docker Hub management and distribution tag inventories conflict",
+                           provider="dockerhub", operation="registry_repository_access",
+                           reason_code="REPOSITORY_IDENTITY_UNVERIFIED",
+                           auth_stage="registry_repository_access", repository_identity="FAILED")
+        classification = EXISTING_REPOSITORY if management_tags else VERIFIED_EMPTY_REPOSITORY
+        return registry_token, DOCKERHUB_IMAGE, classification, frozenset(management_tags)
 
-    def _dockerhub_probe(self, token: str, tag: str) -> tuple[str, dict[str, Any]]:
+    def _dockerhub_probe(self, token: str, tag: str, repository_class: str = REPOSITORY_UNKNOWN,
+                         management_tags: frozenset[str] = frozenset(), *,
+                         expected_config_digest: str | None = None,
+                         expected_manifest_digest: str | None = None) -> tuple[str, dict[str, Any]]:
         url = f"https://registry-1.docker.io/v2/{DOCKERHUB_IMAGE}/manifests/{urllib.parse.quote(tag, safe='._-')}"
         response = self.http.request(url, allowed_host="registry-1.docker.io", headers={
             "Authorization": f"Bearer {token}", "Accept": ", ".join(MANIFEST_TYPES),
@@ -638,19 +1015,41 @@ class RegistryPreflight:
                                operation="manifest_query", reason_code="MANIFEST_RESPONSE_UNEXPECTED",
                                http_status=response.status, auth_stage="manifest_query",
                                repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="FAILED")
-            return EXISTS, _diagnostic(provider="dockerhub", operation=None, reason_code="MANIFEST_EXISTS",
+            published_identity = _verify_published_manifest(
+                response, data, provider="dockerhub", expected_config_digest=expected_config_digest,
+                expected_manifest_digest=expected_manifest_digest,
+            )
+            if repository_class == REPOSITORY_UNKNOWN or tag not in management_tags:
+                raise _failure("Docker Hub manifest exists but is not present in the complete management inventory",
+                               provider="dockerhub", operation="manifest_query",
+                               reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=response.status,
+                               auth_stage="manifest_query", repository_identity="FAILED",
+                               manifest_result="FAILED")
+            return EXISTS, {**_diagnostic(provider="dockerhub", operation=None, reason_code="MANIFEST_EXISTS",
                                        http_status=response.status, auth_stage="manifest_query",
-                                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="VERIFIED_EXISTS")
+                                       repository_identity="VERIFIED_REGISTRY_REPOSITORY", manifest_result="VERIFIED_EXISTS"),
+                            "repository_classification": repository_class, **published_identity}
         if response.status == 404:
             code = _registry_error_code(response)
-            if code == "MANIFEST_UNKNOWN":
-                # The authenticated Hub API and registry tags/list requests
-                # already verified repository identity and access.
-                return ABSENT, _diagnostic(provider="dockerhub", operation=None, reason_code="MANIFEST_ABSENT",
+            if code == "MANIFEST_UNKNOWN" and repository_class in {EXISTING_REPOSITORY, VERIFIED_EMPTY_REPOSITORY}:
+                if tag in management_tags:
+                    raise _failure("Docker Hub management inventory lists a tag whose manifest is absent",
+                                   provider="dockerhub", operation="manifest_query",
+                                   reason_code="REPOSITORY_IDENTITY_UNVERIFIED", http_status=response.status,
+                                   registry_error_code=code, auth_stage="manifest_query",
+                                   repository_identity="FAILED", manifest_result="FAILED")
+                return ABSENT, {**_diagnostic(provider="dockerhub", operation=None, reason_code="MANIFEST_ABSENT",
                                            http_status=response.status, registry_error_code=code,
                                            auth_stage="manifest_query", repository_identity="VERIFIED_REGISTRY_REPOSITORY",
-                                           manifest_result="VERIFIED_ABSENT")
-            if code in {"NAME_UNKNOWN", None}:
+                                           manifest_result="VERIFIED_ABSENT"),
+                                "repository_classification": repository_class}
+            if code == "NAME_UNKNOWN" and repository_class == VERIFIED_EMPTY_REPOSITORY and not management_tags:
+                return ABSENT, {**_diagnostic(provider="dockerhub", operation=None, reason_code="MANIFEST_ABSENT",
+                                           http_status=response.status, registry_error_code=code,
+                                           auth_stage="manifest_query", repository_identity="VERIFIED_MANAGEMENT_API_REPOSITORY",
+                                           manifest_result="VERIFIED_ABSENT"),
+                                "repository_classification": repository_class}
+            if code in {"NAME_UNKNOWN", "MANIFEST_UNKNOWN", None}:
                 reason = "REPOSITORY_IDENTITY_UNVERIFIED"
             elif code in {"DENIED", "UNAUTHORIZED"}:
                 reason = "AUTHORIZATION_FAILED"
@@ -679,11 +1078,19 @@ class RegistryPreflight:
 
     def preflight(self, *, tag: str, tag_set: str, architecture: str | None,
                   repository: str, repository_id: str, actor: str, github_token: str,
-                  dockerhub_username: str, dockerhub_token: str) -> list[dict[str, Any]]:
+                  dockerhub_username: str, dockerhub_token: str,
+                  ghcr_inventory_token: str = "", registry: str = "all",
+                  expected_config_digest: str | None = None,
+                  expected_manifest_digest: str | None = None) -> list[dict[str, Any]]:
+        if registry not in {"all", "ghcr", "dockerhub"}:
+            raise PreflightError("registry selector must be all, ghcr, or dockerhub")
         tags = self._tags(tag, tag_set, architecture)
-        if github_token and actor:
+        credential_kind = "actions_github_token" if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else "owner_user_token"
+        if registry in {"all", "ghcr"} and github_token and actor:
             try:
-                ghcr_context = self._ghcr_context(github_token, actor, repository, repository_id)
+                ghcr_context = self._ghcr_context(github_token, actor, repository, repository_id,
+                                                  credential_kind=credential_kind,
+                                                  inventory_token=ghcr_inventory_token or None)
                 ghcr_error = None
             except PreflightError as error:
                 ghcr_context, ghcr_error = None, error
@@ -694,12 +1101,13 @@ class RegistryPreflight:
                                       auth_stage="unknown")
         else:
             ghcr_context = None
-            ghcr_error = _failure("required GitHub credentials are unavailable", provider="ghcr",
-                                  operation="credential_validation", reason_code="AUTHENTICATION_FAILED",
-                                  auth_stage="github_cli_or_actions_token")
-        if dockerhub_token and dockerhub_username:
+            ghcr_error = (_failure("required GitHub credentials are unavailable", provider="ghcr",
+                                   operation="credential_validation", reason_code="AUTHENTICATION_FAILED",
+                                   auth_stage="github_cli_or_actions_token")
+                          if registry in {"all", "ghcr"} else None)
+        if registry in {"all", "dockerhub"} and dockerhub_token and dockerhub_username:
             try:
-                dockerhub_context = self._dockerhub_context(dockerhub_username, dockerhub_token)
+                dockerhub_context = self._dockerhub_context(dockerhub_username, dockerhub_token, tags)
                 dockerhub_error = None
             except PreflightError as error:
                 dockerhub_context, dockerhub_error = None, error
@@ -710,16 +1118,26 @@ class RegistryPreflight:
                                            reason_code="INTERNAL_ERROR", auth_stage="unknown")
         else:
             dockerhub_context = None
-            dockerhub_error = _failure("required Docker Hub credentials are unavailable", provider="dockerhub",
-                                       operation="credential_validation", reason_code="AUTHENTICATION_FAILED",
-                                       auth_stage="hub_management_api")
+            dockerhub_error = (_failure("required Docker Hub credentials are unavailable", provider="dockerhub",
+                                        operation="credential_validation", reason_code="AUTHENTICATION_FAILED",
+                                        auth_stage="hub_management_api")
+                               if registry in {"all", "dockerhub"} else None)
         results = []
-        for provider, registry, context, context_error, probe in (
+        for provider, registry_url, context, context_error, probe in (
             ("ghcr", f"ghcr.io/{REPOSITORY}", ghcr_context, ghcr_error,
-             lambda ctx, image_tag: self._ghcr_probe(ctx[0], ctx[1], ctx[2], ctx[3], image_tag)),
+             lambda ctx, image_tag: self._ghcr_probe(
+                 ctx[0], ctx[1], ctx[2], ctx[3], image_tag,
+                 expected_config_digest=expected_config_digest,
+                 expected_manifest_digest=expected_manifest_digest,
+             )),
             ("dockerhub", f"docker.io/{DOCKERHUB_NAMESPACE}/{DOCKERHUB_REPOSITORY}", dockerhub_context, dockerhub_error,
-             lambda ctx, image_tag: self._dockerhub_probe(ctx[0], image_tag)),
+             lambda ctx, image_tag: self._dockerhub_probe(
+                 ctx[0], image_tag, ctx[2], ctx[3], expected_config_digest=expected_config_digest,
+                 expected_manifest_digest=expected_manifest_digest,
+             )),
         ):
+            if registry not in {"all", provider}:
+                continue
             for image_tag in tags:
                 if context is None:
                     state = UNKNOWN
@@ -735,7 +1153,11 @@ class RegistryPreflight:
                         diagnostic = _diagnostic(provider=provider, operation="preflight",
                                                  reason_code="INTERNAL_ERROR", auth_stage="unknown",
                                                  repository_identity="UNKNOWN", manifest_result="FAILED")
-                results.append({"registry": registry, "tag": image_tag, "state": state,
+                classification = diagnostic.get("repository_classification", REPOSITORY_UNKNOWN)
+                if context is not None and classification == REPOSITORY_UNKNOWN:
+                    classification = context[2]
+                results.append({"registry": registry_url, "tag": image_tag, "state": state,
+                                "repository_classification": classification,
                                 "diagnostic": diagnostic})
         return results
 
@@ -755,8 +1177,15 @@ def main() -> None:
     parser.add_argument("--release-tag", required=True)
     parser.add_argument("--tag-set", choices=("all", "platform", "indexes"), default="all")
     parser.add_argument("--architecture", choices=("amd64", "arm64"))
+    parser.add_argument("--registry", choices=("all", "ghcr", "dockerhub"), default="all")
+    parser.add_argument("--require-existing", action="store_true",
+                        help="verify a just-published reference instead of requiring it to be absent")
+    parser.add_argument("--expected-config-digest")
+    parser.add_argument("--expected-manifest-digest")
     parser.add_argument("--output", required=False)
     args = parser.parse_args()
+    if args.require_existing and (not args.expected_config_digest or not args.expected_manifest_digest):
+        parser.error("--require-existing needs --expected-config-digest and --expected-manifest-digest")
     try:
         results = RegistryPreflight().preflight(
             tag=args.release_tag, tag_set=args.tag_set, architecture=args.architecture,
@@ -764,6 +1193,10 @@ def main() -> None:
             repository_id=os.environ.get("GITHUB_REPOSITORY_ID", ""),
             actor=os.environ.get("GITHUB_ACTOR", ""),
             github_token=os.environ.get("GH_TOKEN", ""),
+            ghcr_inventory_token=os.environ.get("GHCR_INVENTORY_TOKEN", ""),
+            registry=args.registry,
+            expected_config_digest=args.expected_config_digest,
+            expected_manifest_digest=args.expected_manifest_digest,
             dockerhub_username=os.environ.get("DOCKERHUB_USERNAME", ""),
             dockerhub_token=os.environ.get("DOCKERHUB_TOKEN", ""),
         )
@@ -781,8 +1214,10 @@ def main() -> None:
         with open(args.output, "w", encoding="utf-8", newline="\n") as target:
             target.write(text)
     print(text, end="")
-    if any(item["state"] != ABSENT for item in results):
-        raise SystemExit("registry preflight blocked: every destination must be CONFIRMED_ABSENT")
+    required_state = EXISTS if args.require_existing else ABSENT
+    if not results or any(item["state"] != required_state for item in results):
+        expectation = "EXISTS with the expected qualified image digests" if args.require_existing else "CONFIRMED_ABSENT"
+        raise SystemExit(f"registry preflight blocked: every destination must be {expectation}")
 
 
 if __name__ == "__main__":
