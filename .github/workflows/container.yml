@@ -449,25 +449,36 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Confirm all registry destinations are authenticated and absent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          python scripts/registry_preflight.py \
+            --release-tag "$RELEASE_TAG" \
+            --tag-set all \
+            --output "$RUNNER_TEMP/registry-preflight-initial.json"
+
       - name: Publish the same qualified images and assemble multi-platform references
         id: image
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
           ghcr_ref="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cloudattack-community"
           dockerhub_ref="docker.io/${DOCKERHUB_USERNAME}/cloudattack-community"
-          for ref in "$ghcr_ref:$RELEASE_TAG" "$dockerhub_ref:$RELEASE_TAG" \
-            "$ghcr_ref:$RELEASE_TAG-amd64" "$ghcr_ref:$RELEASE_TAG-arm64" \
-            "$dockerhub_ref:$RELEASE_TAG-amd64" "$dockerhub_ref:$RELEASE_TAG-arm64"; do
-            if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
-              echo "Refusing to overwrite existing immutable container tag $ref" >&2
-              exit 1
-            fi
-          done
           for arch in amd64 arm64; do
+            python scripts/registry_preflight.py \
+              --release-tag "$RELEASE_TAG" \
+              --tag-set platform \
+              --architecture "$arch"
             docker tag "cloudattack:qualified-$arch" "$ghcr_ref:$RELEASE_TAG-$arch"
             docker tag "cloudattack:qualified-$arch" "$dockerhub_ref:$RELEASE_TAG-$arch"
             docker push "$ghcr_ref:$RELEASE_TAG-$arch"
@@ -478,6 +489,9 @@ jobs:
               test "$remote_config" = "$expected_config"
             done
           done
+          python scripts/registry_preflight.py \
+            --release-tag "$RELEASE_TAG" \
+            --tag-set indexes
           docker buildx imagetools create --tag "$ghcr_ref:$RELEASE_TAG" \
             "$ghcr_ref:$RELEASE_TAG-amd64" "$ghcr_ref:$RELEASE_TAG-arm64"
           docker buildx imagetools create --tag "$dockerhub_ref:$RELEASE_TAG" \
